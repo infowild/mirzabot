@@ -14,8 +14,13 @@ $month_date_time_start = time() - 86400;
 $month_date_time_start = date('Y/m/d H:i:s',$month_date_time_start);
 $stmt = $pdo->prepare("SELECT * FROM Payment_report WHERE time < '$month_date_time_start' AND payment_Status = 'Unpaid'");
 $stmt->execute();
+$expire = $pdo->prepare("UPDATE Payment_report SET payment_Status = 'expire' WHERE id = ? AND payment_Status = 'Unpaid'");
 
 while ($result = $stmt->fetch(PDO::FETCH_ASSOC)) {
+    $expire->execute([$result['id']]);
+    if ($expire->rowCount() !== 1) {
+        continue;
+    }
     $status_var = [
         'cart to cart' =>  $textbotlang['textbot']['cartToCart'],
         'aqayepardakht' => $textbotlang['textbot']['aqayePardakht'],
@@ -36,5 +41,4 @@ while ($result = $stmt->fetch(PDO::FETCH_ASSOC)) {
     $textexpire = sprintf($textbotlang['hardcoded']['invoiceExpiredNotice'], $status_var, $result['id_order'], $result['price']);
 // sendmessage($result['id_user'], $textexpire, null, 'html');
 deletemessage($result['id_user'], $result['message_id']);
-update("Payment_report","payment_Status","expire","id_order",$result['id_order']);
 }

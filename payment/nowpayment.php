@@ -22,13 +22,14 @@ if (isset($data['payment_status']) && $data['payment_status'] == "finished") {
     if ($Payment_report) {
         if ($Payment_report['payment_Status'] == "paid")
             return;
-        DirectPayment($Payment_report['id_order'], "../images.jpg");
+        if (!DirectPayment($Payment_report['id_order'], "../images.jpg")) {
+            return;
+        }
         $pricecashback = select("PaySetting", "ValuePay", "NamePay", "cashbacknowpayment", "select")['ValuePay'];
         $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select");
         if ($pricecashback != "0") {
             $result = ($Payment_report['price'] * $pricecashback) / 100;
-            $Balance_confrim = intval($Balance_id['Balance']) + $result;
-            update("user", "Balance", $Balance_confrim, "id", $Balance_id['id']);
+            incrementUserBalance($Balance_id['id'], $result);
             $pricecashback = number_format($pricecashback);
             $text_report = sprintf($textbotlang['paymentGateway']['giftReport'], $result);
             sendmessage($Balance_id['id'], $text_report, null, 'HTML');
@@ -42,6 +43,5 @@ if (isset($data['payment_status']) && $data['payment_status'] == "finished") {
                 'parse_mode' => "HTML"
             ]);
         }
-        update("Payment_report", "payment_Status", "paid", "id_order", $Payment_report['id_order']);
     }
 }

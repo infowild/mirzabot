@@ -726,6 +726,12 @@ switch ($data['actions']) {
             ]);
             return;
         }
+        $requestLock = acquireBotLock('user-request', (string) $usercheck['id']);
+        if ($requestLock === null) {
+            http_response_code(503);
+            echo json_encode(['status' => false, 'msg' => $textbotlang['hardcoded']['subscriptionCreateGenericError']]);
+            return;
+        }
         $panel = select("marzban_panel", "*", "code_panel", $data['country_id'], "select");
         if (empty($panel)) {
             http_response_code(500);
@@ -743,10 +749,12 @@ switch ($data['actions']) {
             ));
             return;
         }
-        $user_info = select("user", "*", "token", $tokencheck, "select");
-        $usernameinvoice = select("invoice", "username", null, null, "FETCH_COLUMN");
+        $user_info = select("user", "*", "id", $usercheck['id'], "select", ['cache' => false]);
         if (empty($data['custom_service'])) {
-            $product = select("product", "*", "code_product", $data['service_id'], "select");
+            $statement = $pdo->prepare("SELECT * FROM product WHERE code_product = ? AND agent = ?
+                AND Location IN (?, '/all') ORDER BY (Location = '/all'), id LIMIT 1");
+            $statement->execute([$data['service_id'], $user_info['agent'], $panel['name_panel']]);
+            $product = $statement->fetch(PDO::FETCH_ASSOC);
         } else {
             $pAgent = $user_info['agent'];
             $pcvData  = json_decode($panel['customvolume']      ?? '{}', true) ?? [];
@@ -762,6 +770,13 @@ switch ($data['actions']) {
             $maintime             = $pmtData[$pAgent]  ?? 0;
             $maxtime              = $pmxtData[$pAgent] ?? 0;
             $customsrvice         = $data['custom_service'];
+            if ($panel['type'] === 'Manualsale' || ($panel['type'] !== 'x-ui_single' && (int) $statuscustomvolume !== 1) || !is_array($customsrvice)
+                || filter_var($customsrvice['time_days'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false
+                || filter_var($customsrvice['traffic_gb'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
+                http_response_code(422);
+                echo json_encode(['status' => false, 'msg' => $textbotlang['hardcoded']['invalidVolumeRestart']]);
+                return;
+            }
             $custompricevalue     = $ppvData[$pAgent]  ?? 0;
             $customtimevalueprice = $pptData[$pAgent]  ?? 0;
             $product = array(
@@ -809,11 +824,11 @@ switch ($data['actions']) {
             ));
             return;
         }
-        $randomString = bin2hex(random_bytes(4));
-        $username_ac = generateUsername($user_info['id'], $panel['MethodUsername'], $user_info['username'], $randomString, $data['custom_username'], $panel['namecustom'], $user_info['namecustom']);
+        $randomString = bin2hex(random_bytes(8));
+        $username_ac = generateUsername($user_info['id'], $panel['MethodUsername'], $user_info['username'], substr($randomString, 0, 8), $data['custom_username'] ?? '', $panel['namecustom'], $user_info['namecustom']);
         $username_ac = strtolower($username_ac);
-        $DataUserOut = $ManagePanel->DataUser($panel['name_panel'], $username_ac);
-        if (isset($DataUserOut['username']) || in_array($username_ac, $usernameinvoice)) {
+        $usernameLock = lockAvailableServiceUsername($panel['name_panel'], $username_ac, $panel['MethodUsername'] !== $textbotlang['keyboard']['customUsername']);
+        if ($usernameLock === null) {
             http_response_code(500);
             echo json_encode(array(
                 'status' => false,
@@ -825,13 +840,21 @@ switch ($data['actions']) {
             'volume' => false,
             'time' => false,
         ));
-        $stmt = $connect->prepare("INSERT IGNORE INTO invoice (id_user, id_invoice, username,time_sell, Service_location, name_product, price_product, Volume, Service_time,Status,note,refral,notifctions) VALUES (?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?,?)");
-        $Status = "active";
+        $stmt = $connect->prepare("INSERT INTO invoice (id_user, id_invoice, username,time_sell, Service_location, name_product, price_product, Volume, Service_time,Status,note,refral,notifctions) VALUES (?, ?, ?, ?, ?, ?, ?, ?,?,?,?,?,?)");
+        $Status = "unpaid";
         $date = time();
-        $data['custom_note'] = strval($data['custom_note']) <= 1 ? null : $data['custom_note'];
+        $data['custom_note'] = strlen((string) ($data['custom_note'] ?? '')) <= 1 ? null : $data['custom_note'];
         $stmt->bind_param("sssssssssssss", $user_info['id'], $randomString, $username_ac, $date, $panel['name_panel'], $product['name_product'], $product['price_product'], $product['Volume_constraint'], $product['Service_time'], $Status, $data['custom_note'], $user_info['affiliates'], $notifctions);
         $stmt->execute();
         $stmt->close();
+        releaseBotLock($usernameLock);
+        clearSelectCache('invoice');
+        if (!reserveWalletFunds($user_info['id'], $product['price_product'])) {
+            update("invoice", "Status", "Unsuccessful", "id_invoice", $randomString);
+            http_response_code(409);
+            echo json_encode(['status' => false, 'msg' => $textbotlang['hardcoded']['balanceLessThanPrice']]);
+            return;
+        }
         $datetimestep = strtotime("+" . $product['Service_time'] . "days");
         if ($product['Service_time'] == 0) {
             $datetimestep = 0;
@@ -841,12 +864,15 @@ switch ($data['actions']) {
         $datac = array(
             'expire' => $datetimestep,
             'data_limit' => $product['Volume_constraint'] * pow(1024, 3),
+            'invoice_id' => $randomString,
             'from_id' => $user_info['id'],
             'username' => $user_info['username'],
             'type' => 'buy'
         );
         $dataoutput = $ManagePanel->createUser($panel['name_panel'], $product['code_product'], $username_ac, $datac);
-        if ($dataoutput['username'] == null) {
+        if (empty($dataoutput['username'])) {
+            update("invoice", "Status", "Unsuccessful", "id_invoice", $randomString);
+            incrementUserBalance($user_info['id'], $product['price_product']);
             http_response_code(500);
             echo json_encode(array(
                 'status' => false,
@@ -865,6 +891,7 @@ switch ($data['actions']) {
             }
             return;
         }
+        update("invoice", "Status", "active", "id_invoice", $randomString);
         if ($panel['type'] == 'x-ui_single' && !empty($dataoutput['subId'])) {
             update("invoice", "uuid", $dataoutput['subId'], "id_invoice", $randomString);
         }
@@ -890,19 +917,12 @@ switch ($data['actions']) {
         $textcreatuser = str_replace('{config}', "<code>{$output_config_link}</code>", $textcreatuser);
         $textcreatuser = str_replace('{links}', $config, $textcreatuser);
         $textcreatuser = str_replace('{links2}', $output_config_link, $textcreatuser);
-        sendMessageService($panel, $dataoutput['configs'], $output_config_link, $user_info['username'], null, $textcreatuser, $randomString, $user_info['id'], $image = '../images.jpg');
-        if (intval($product['price_product']) != 0) {
-            $Balance_prim = $user_info['Balance'] - $product['price_product'];
-            update("user", "Balance", $Balance_prim, "id", $user_info['id']);
+        if (in_array($panel['type'], ['Manualsale', 'ibsng', 'mikrotik'], true)) {
+            $textcreatuser = str_replace('{password}', $dataoutput['subscription_url'], $textcreatuser);
+            update("invoice", "user_info", $dataoutput['subscription_url'], "id_invoice", $randomString);
         }
-        if ($panel['MethodUsername'] == $textbotlang['keyboard']['customTextSequential'] || $panel['MethodUsername'] == $textbotlang['keyboard']['usernameSequential'] || $panel['MethodUsername'] == $textbotlang['keyboard']['numericIdSequential'] || $panel['MethodUsername'] == $textbotlang['keyboard']['agentCustomTextSequential']) {
-            $value = intval($user_info['number_username']) + 1;
-            update("user", "number_username", $value, "id", $user_info['id']);
-            if ($panel['MethodUsername'] == $textbotlang['keyboard']['customTextSequential'] || $panel['MethodUsername'] == $textbotlang['keyboard']['agentCustomTextSequential']) {
-                $value = intval($setting['numbercount']) + 1;
-                update("setting", "numbercount", $value);
-            }
-        }
+        sendMessageService($panel, $dataoutput['configs'] ?? [], $output_config_link, $dataoutput['username'], null, $textcreatuser, $randomString, $user_info['id'], '../images.jpg');
+        advanceUsernameCounters($panel['MethodUsername'], $user_info['id']);
         $affiliatescommission = select("affiliates", "*", null, null, "select");
         $marzbanporsant_one_buy = select("affiliates", "*", null, null, "select");
         $stmt = $pdo->prepare("SELECT * FROM invoice WHERE name_product != '{$textbotlang['Admin']['adminphp']['db_test_service_name']}'  AND id_user = :id_user");
@@ -914,13 +934,12 @@ switch ($data['actions']) {
                 if ($countinvoice == 1) {
                     $result = ($product['price_product'] * $setting['affiliatespercentage']) / 100;
                     $user_Balance = select("user", "*", "id", $user_info['affiliates'], "select");
-                    $Balance_prim = $user_Balance['Balance'] + $result;
                     if (intval($setting['scorestatus']) == 1) {
                         sendmessage($user_info['affiliates'], $textbotlang['hardcoded']['pointsEarned2'], null, 'html');
                         $scorenew = $user_Balance['score'] + 2;
                         update("user", "score", $scorenew, "id", $user_info['affiliates']);
                     }
-                    update("user", "Balance", $Balance_prim, "id", $user_info['affiliates']);
+                    incrementUserBalance($user_info['affiliates'], $result);
                     $result = number_format($result);
                     $dateacc = date('Y/m/d H:i:s');
                     $textadd = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidUserMiniapp'], $result);
@@ -938,13 +957,12 @@ switch ($data['actions']) {
 
                     $result = ($product['price_product'] * $setting['affiliatespercentage']) / 100;
                     $user_Balance = select("user", "*", "id", $user_info['affiliates'], "select");
-                    $Balance_prim = $user_Balance['Balance'] + $result;
                     if (intval($setting['scorestatus']) == 1) {
                         sendmessage($user_info['affiliates'], $textbotlang['hardcoded']['pointsEarned2b'], null, 'html');
                         $scorenew = $user_Balance['score'] + 2;
                         update("user", "score", $scorenew, "id", $user_info['affiliates']);
                     }
-                    update("user", "Balance", $Balance_prim, "id", $user_info['affiliates']);
+                    incrementUserBalance($user_info['affiliates'], $result);
                     $result = number_format($result);
                     $dateacc = date('Y/m/d H:i:s');
                     $textadd = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidUserMiniapp2'], $result);

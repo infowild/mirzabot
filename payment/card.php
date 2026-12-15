@@ -71,7 +71,7 @@ if(preg_match('/\+([\d,]+)/', $valuepost, $matches)) {
     $amountInteger = str_replace(',', '', $matches[1])*0.1;
 }}
 elseif($name_bank  == "sheahr"){
-if(preg_match('/مبلغ:(\d+(?:,\d+)*)ريال//', $valuepost, $matches)) {
+if(preg_match('/مبلغ:(\d+(?:,\d+)*)ريال/u', $valuepost, $matches)) {
     $amountInteger = str_replace(',', '', $matches[1])*0.1;
 }}
 elseif($name_bank  == "maskan"){
@@ -79,7 +79,6 @@ if(preg_match('/انتقال اينترنت:\D*([\d,]+)/u', $valuepost, $matches
     $amountInteger = str_replace(',', '', $matches[1])*0.1;
 }}elseif($name_bank  == "parsian"){
 if(preg_match('/مبلغ:(\d{1,3}(?:,\d{3})*)\+/', $valuepost, $matches)) {
-    file_put_contents('ss',json_encode($matches));
     $amountInteger = str_replace(',', '', $matches[1])*0.1;
 }}elseif($name_bank  == "sphe"){
 if(preg_match('/مبلغ:\s*([\d,]+)\s*ريال/', $valuepost, $matches)) {
@@ -93,12 +92,16 @@ if(preg_match('/(\d{1,3}(?:,\d{3})*\+)/', $valuepost, $matches)) {
 }}
 
 
-if (is_numeric($amountInteger) && substr($amountInteger, -3) === '000')return;
-if(isset($amountInteger) && $amountInteger !== NULL){
-    $datauser = mysqli_fetch_assoc(mysqli_query($connect, "SELECT * FROM Payment_report WHERE price = '$amountInteger' AND (payment_Status = 'Unpaid' OR payment_Status = 'waiting')"));
-    $order_id = $datauser['id_order'];
-    $Payment_report = mysqli_fetch_assoc(mysqli_query($connect, "SELECT * FROM Payment_report WHERE id_order = '$order_id' LIMIT 1"));
-    if(!isset($Payment_report['price']) || $Payment_report['price'] == null)return;
+if (isset($amountInteger) && $amountInteger > 0 && floor($amountInteger) == $amountInteger && (int) $amountInteger % 1000 !== 0) {
+    $statement = $pdo->prepare("SELECT * FROM Payment_report WHERE price = ? AND Payment_Method = 'cart to cart'
+        AND payment_Status IN ('Unpaid', 'waiting') AND bottype IS NULL LIMIT 2");
+    $statement->execute([(string) (int) $amountInteger]);
+    $payments = $statement->fetchAll(PDO::FETCH_ASSOC);
+    if (count($payments) !== 1) {
+        return;
+    }
+    $Payment_report = $payments[0];
+    $order_id = $Payment_report['id_order'];
     $Balance_id = mysqli_fetch_assoc(mysqli_query($connect, "SELECT * FROM user WHERE id = '{$Payment_report['id_user']}' LIMIT 1"));
     $textbotlang = languagechange();
 
@@ -110,8 +113,9 @@ if(isset($amountInteger) && $amountInteger !== NULL){
             'cache_time' => 5,
         ));
         return;}
-        DirectPayment($order_id,"../images.jpg");
-        update("Payment_report","payment_Status","paid",'id_order',$order_id);
+        if (!DirectPayment($order_id,"../images.jpg")) {
+            return;
+        }
     $balanceformatsell = number_format(mysqli_fetch_assoc(mysqli_query($connect, "SELECT (Balance) FROM user WHERE id = '{$Payment_report['id_user']}' LIMIT 1"))['Balance'], 0);
     $paymentreports = select("topicid","idreport","report","paymentreport","select")['idreport'];
     $text_report = sprintf($textbotlang['paymentGateway']['reportCard'], $Payment_report['price'], $Balance_id['id'], $Balance_id['username'], $balanceformatsell, $order_id);

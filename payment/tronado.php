@@ -41,13 +41,14 @@ if ($Payment_report['payment_Status'] != "paid") {
     if ($response && $response['IsPaid'] && $data['IsPaid'] && $data['TronAmount'] == $response['TronAmount']) {
         echo json_encode(array("status" => true));
         $textbotlang = languagechange();
-        DirectPayment($data['PaymentID'], "../images.jpg");
+        if (!DirectPayment($data['PaymentID'], "../images.jpg")) {
+            return;
+        }
         $pricecashback = select("PaySetting", "ValuePay", "NamePay", "chashbackiranpay2", "select")['ValuePay'];
         $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select");
         if ($pricecashback != "0") {
             $result = ($Payment_report['price'] * $pricecashback) / 100;
-            $Balance_confrim = intval($Balance_id['Balance']) + $result;
-            update("user", "Balance", $Balance_confrim, "id", $Balance_id['id']);
+            incrementUserBalance($Balance_id['id'], $result);
             $pricecashback = number_format($pricecashback);
             $text_report = sprintf($textbotlang['paymentGateway']['giftReport'], $result);
             sendmessage($Balance_id['id'], $text_report, null, 'HTML');
@@ -58,11 +59,6 @@ if ($Payment_report['payment_Status'] != "paid") {
             $balancelow = $textbotlang['paymentGateway']['lowAmount'];
         }
         $text_reportpayment = sprintf($textbotlang['paymentGateway']['reportTronado'], $balancelow, $Balance_id['username'], $Balance_id['id'], $price, $data['Hash'], $data['TronAmount']);
-        $Status_change = "paid";
-        $statement = $pdo->prepare("UPDATE Payment_report SET payment_Status = :payment_Status WHERE id_order = :id_order");
-        $statement->bindValue(':payment_Status', $Status_change);
-        $statement->bindValue(':id_order', $Payment_report['id_order']);
-        $statement->execute();
         $database = json_encode($data);
         $statement = $pdo->prepare("UPDATE Payment_report SET dec_not_confirmed = :dec_not_confirmed WHERE id_order = :id_order");
         $statement->bindValue(':dec_not_confirmed', $database);

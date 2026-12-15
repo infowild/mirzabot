@@ -2753,13 +2753,14 @@ elseif ($datain == "systemsms") {
         Editmessagetext($from_id, $message_id, $textconfrom, $Confirm_pay);
         return;
     }
-    DirectPayment($order_id);
+    if (!DirectPayment($order_id)) {
+        return;
+    }
     $pricecashback = select("PaySetting", "ValuePay", "NamePay", "chashbackcart", "select")['ValuePay'];
     $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select");
     if ($pricecashback != "0") {
         $result = ($Payment_report['price'] * $pricecashback) / 100;
-        $Balance_confrim = intval($Balance_id['Balance']) + $result;
-        update("user", "Balance", $Balance_confrim, "id", $Balance_id['id']);
+        incrementUserBalance($Balance_id['id'], $result);
         $pricecashback = number_format($pricecashback);
         $text_report = sprintf($textbotlang['Admin']['adminphp']['msg_user_amount_sub'], $result);
         sendmessage($Balance_id['id'], $text_report, null, 'HTML');
@@ -2774,10 +2775,6 @@ elseif ($datain == "systemsms") {
             'parse_mode' => "HTML"
         ]);
     }
-    update("Payment_report", "payment_Status", "paid", "id_order", $Payment_report['id_order']);
-    update("user", "Processing_value_one", "none", "id", $Balance_id['id']);
-    update("user", "Processing_value_tow", "none", "id", $Balance_id['id']);
-    update("user", "Processing_value_four", "none", "id", $Balance_id['id']);
 } elseif (preg_match('/reject_pay_(\w+)/', $datain, $datagetr) && ($adminrulecheck['rule'] == "administrator" || $adminrulecheck['rule'] == "Seller")) {
     $id_order = $datagetr[1];
     $Payment_report = select("Payment_report", "*", "id_order", $id_order, "select");
@@ -2788,6 +2785,15 @@ elseif ($datain == "systemsms") {
             'show_alert' => true,
             'cache_time' => 5,
         ));
+        return;
+    }
+    $paymentLock = acquireBotLock('payment-user', (string) $Payment_report['id_user']);
+    if ($paymentLock === null) {
+        http_response_code(503);
+        return;
+    }
+    $Payment_report = select("Payment_report", "*", "id_order", $id_order, "select", ['cache' => false]);
+    if (!$Payment_report) {
         return;
     }
     update("user", "Processing_value", $Payment_report['id_user'], "id", $from_id);
@@ -2802,6 +2808,7 @@ elseif ($datain == "systemsms") {
         return;
     }
     update("Payment_report", "payment_Status", "reject", "id_order", $id_order);
+    releaseBotLock($paymentLock);
 
     sendmessage($from_id, $textbotlang['Admin']['Payment']['reasonRejecting'], $backadmin, 'HTML');
     step('reject-dec', $from_id);
@@ -4949,6 +4956,9 @@ elseif ($datain == "systemsms") {
 } elseif (preg_match('/addbalamceuser_(\w+)/', $datain, $datagetr) && ($adminrulecheck['rule'] == "administrator" || $adminrulecheck['rule'] == "Seller")) {
     $id_order = $datagetr[1];
     $Payment_report = select("Payment_report", "*", "id_order", $id_order, "select");
+    if (!$Payment_report) {
+        return;
+    }
     update("user", "Processing_value", $id_order, "id", $from_id);
     if ($Payment_report['payment_Status'] == "paid" || $Payment_report['payment_Status'] == "reject") {
         $ff = telegram('answerCallbackQuery', array(
@@ -4959,8 +4969,6 @@ elseif ($datain == "systemsms") {
         ));
         return;
     }
-    update("Payment_report", "payment_Status", "paid", "id_order", $id_order);
-
     sendmessage($from_id, $textbotlang['Admin']['manageUser']['addBalanceUserDesc'], $backadmin, 'html');
     step('addbalancemanual', $from_id);
     Editmessagetext($from_id, $message_id, $text_inline, null);
@@ -4969,12 +4977,29 @@ elseif ($datain == "systemsms") {
         sendmessage($from_id, $textbotlang['Admin']['Balance']['invalidPrice'], $backadmin, 'HTML');
         return;
     }
-    sendmessage($from_id, $textbotlang['Admin']['Balance']['addBalanceUser'], $keyboardadmin, 'HTML');
     $Payment_report = select("Payment_report", "*", "id_order", $user['Processing_value'], "select");
+    if (!$Payment_report) {
+        return;
+    }
+    $paymentLock = acquireBotLock('payment-user', (string) $Payment_report['id_user']);
+    if ($paymentLock === null) {
+        http_response_code(503);
+        return;
+    }
+    $Payment_report = select("Payment_report", "*", "id_order", $user['Processing_value'], "select", ['cache' => false]);
+    if (!$Payment_report || in_array(strtolower($Payment_report['payment_Status']), ['paid', 'reject'], true)) {
+        step('home', $from_id);
+        sendmessage($from_id, $textbotlang['Admin']['Payment']['reviewedPayment'], $keyboardadmin, 'HTML');
+        return;
+    }
     $Balance_user = select("user", "*", "id", $Payment_report['id_user'], "select");
-    $Balance_add_user = $Balance_user['Balance'] + $text;
+    if (!$Balance_user) {
+        return;
+    }
     $balanceusers = number_format($text, 0);
-    update("user", "Balance", $Balance_add_user, "id", $Payment_report['id_user']);
+    creditConfirmedPayment($Payment_report, $text);
+    releaseBotLock($paymentLock);
+    sendmessage($from_id, $textbotlang['Admin']['Balance']['addBalanceUser'], $keyboardadmin, 'HTML');
     $textadd = sprintf($textbotlang['Admin']['adminphp']['msg_user_balance_amount_add_3'], $balanceusers);
     sendmessage($Payment_report['id_user'], $textadd, null, 'HTML');
     $text_report = sprintf($textbotlang['Admin']['adminphp']['msg_user_admin_balance_4'], $Payment_report['id_user'], $Balance_user['username'], $Payment_report['price'], $text);

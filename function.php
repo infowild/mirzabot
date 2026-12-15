@@ -236,7 +236,7 @@ function quoteSqlIdentifier($identifier)
 
 function redactSensitiveValue($value, $key = '')
 {
-    if (preg_match('/(?:token|authorization|cookie|api[-_]?key|password|secret)/i', (string) $key)) {
+    if (preg_match('/(?:token|authorization|cookie|api[-_]?key|password|secret|^uuid$|^user_info$|^output$|^dec_not_confirmed$)/i', (string) $key)) {
         return '[REDACTED]';
     }
     if (is_array($value)) {
@@ -532,19 +532,27 @@ function generateUUID()
 
     return $uuid;
 }
-function rate_arze()
+function rate_arze(array $symbols = ['USD', 'TRX']): ?array
 {
-    $arze_rate = [];
-    $requests_tron = json_decode(file_get_contents('https://api.diadata.org/v1/assetQuotation/Tron/0x0000000000000000000000000000000000000000'), true);
-    $html_read = file_get_contents("https://www.bon-bast.com/");
-    preg_match('/<span>\s*([\d,]+)\s*<\/span>/', $html_read, $matches);
-    if (!empty($matches[1])) {
-        $requestsusd = str_replace(',', '', $matches[1]);
+    $html = outputlink('https://www.bon-bast.com/');
+    if ($html === null || !preg_match('/<span>\s*([\d,]+)\s*<\/span>/', $html, $matches)) {
+        return null;
     }
-    $arze_rate['USD'] = intval($requestsusd);
-    $arze_rate['TRX'] = intval($requests_tron['Price'] * $arze_rate['USD']);
-
-    return $arze_rate;
+    $usd = (int) str_replace(',', '', $matches[1]);
+    if ($usd <= 0) {
+        return null;
+    }
+    $rates = ['USD' => $usd];
+    if (in_array('TRX', $symbols, true)) {
+        $response = outputlink('https://api.diadata.org/v1/assetQuotation/Tron/0x0000000000000000000000000000000000000000');
+        $quote = json_decode($response ?? '', true);
+        $trx = (int) ((float) ($quote['Price'] ?? 0) * $usd);
+        if ($trx <= 0) {
+            return null;
+        }
+        $rates['TRX'] = $trx;
+    }
+    return $rates;
 }
 function updatePaymentMessageId($response, $orderId)
 {
@@ -693,6 +701,125 @@ function formatBytes($bytes, $precision = 2): string
     ];
     return round(pow(1024, $base - $power), $precision) . ' ' . $suffixes[$power];
 }
+function acquireBotLock(string $scope, string $id): ?string
+{
+    global $pdo, $dbname;
+    $name = 'mirzabot:' . substr(hash('sha256', "$dbname:$scope:$id"), 0, 54);
+    $statement = $pdo->prepare('SELECT GET_LOCK(?, 10)');
+    $statement->execute([$name]);
+    return (int) $statement->fetchColumn() === 1 ? $name : null;
+}
+
+function releaseBotLock(string $name): void
+{
+    global $pdo;
+    $statement = $pdo->prepare('SELECT RELEASE_LOCK(?)');
+    $statement->execute([$name]);
+    $statement->closeCursor();
+}
+
+function incrementUserBalance($userId, $change): void
+{
+    global $pdo;
+    $statement = $pdo->prepare('UPDATE user SET Balance = COALESCE(NULLIF(Balance, \'\'), 0) + ? WHERE id = ?');
+    $statement->execute([$change, $userId]);
+    clearSelectCache('user');
+}
+
+function reserveWalletFunds($userId, $amount, $debtLimit = 0): bool
+{
+    global $pdo;
+    if ($amount == 0) {
+        return true;
+    }
+    if ($amount < 0) {
+        return false;
+    }
+    $condition = $debtLimit === null ? '' : ' AND COALESCE(NULLIF(Balance, \'\'), 0) - ? >= ?';
+    $statement = $pdo->prepare('UPDATE user SET Balance = COALESCE(NULLIF(Balance, \'\'), 0) - ? WHERE id = ?' . $condition);
+    $parameters = $debtLimit === null ? [$amount, $userId] : [$amount, $userId, $amount, -$debtLimit];
+    $statement->execute($parameters);
+    clearSelectCache('user');
+    return $statement->rowCount() === 1;
+}
+
+function lockAvailableServiceUsername($panel, string &$username, bool $allowSuffix = true): ?string
+{
+    global $pdo, $ManagePanel;
+    if (strlen($username) < 3) {
+        return null;
+    }
+    $original = $username;
+    $exists = $pdo->prepare("SELECT 1 FROM invoice WHERE username = ? LIMIT 1");
+    for ($attempt = 0; $attempt < 3; $attempt++) {
+        $lock = acquireBotLock('service-username', strtolower($username));
+        if ($lock === null) {
+            return null;
+        }
+        $keepLock = false;
+        try {
+            $exists->execute([$username]);
+            $hasInvoice = $exists->fetchColumn() !== false;
+            $exists->closeCursor();
+            if (!$hasInvoice && !isset($ManagePanel->DataUser($panel, $username)['username'])) {
+                $keepLock = true;
+                return $lock;
+            }
+        } finally {
+            if (!$keepLock) {
+                releaseBotLock($lock);
+            }
+        }
+        if (!$allowSuffix) {
+            return null;
+        }
+        $username = substr($original, 0, 23) . '_' . bin2hex(random_bytes(4));
+    }
+    return null;
+}
+
+function paymentInvoice(array $payment, string $reference, bool $purchase = false)
+{
+    global $pdo;
+    if ($purchase && str_starts_with($reference, '@')) {
+        $statement = $pdo->prepare('SELECT * FROM invoice WHERE id_user = ? AND id_invoice = ?');
+        $statement->execute([$payment['id_user'], substr($reference, 1)]);
+    } else {
+        // Legacy payments identify the service by username. Ambiguous matches are unsafe.
+        $statement = $pdo->prepare('SELECT * FROM invoice WHERE id_user = ? AND username = ? LIMIT 2');
+        $statement->execute([$payment['id_user'], $reference]);
+    }
+    $invoices = $statement->fetchAll(PDO::FETCH_ASSOC);
+    return count($invoices) === 1 ? $invoices[0] : false;
+}
+
+function creditConfirmedPayment(array $payment, $amount): void
+{
+    global $pdo;
+    $pdo->beginTransaction();
+    try {
+        incrementUserBalance($payment['id_user'], $amount);
+        $statement = $pdo->prepare("UPDATE Payment_report SET payment_Status = 'paid' WHERE id = ?");
+        $statement->execute([$payment['id']]);
+        $pdo->commit();
+        clearSelectCache('Payment_report');
+    } catch (Throwable $error) {
+        $pdo->rollBack();
+        throw $error;
+    }
+}
+
+function creditUnfulfilledPayment(array $payment, $walletShare = 0): void
+{
+    global $textbotlang;
+    creditConfirmedPayment($payment, $payment['price'] + $walletShare);
+    sendmessage($payment['id_user'], sprintf(
+        $textbotlang['hardcoded']['balanceChargedThanks'],
+        number_format($payment['price']),
+        $payment['id_order']
+    ), null, 'HTML');
+}
+
 function generateUsername($from_id, $Metode, $username, $randomString, $text, $namecustome, $usernamecustom)
 {
     global $textbotlang;
@@ -731,6 +858,24 @@ function generateUsername($from_id, $Metode, $username, $randomString, $text, $n
         return $usernamecustom . "_" . $user['number_username'];
     }
 }
+
+function advanceUsernameCounters(string $method, $userId, int $count = 1): void
+{
+    global $pdo, $textbotlang;
+    $labels = $textbotlang['keyboard'];
+    $sharedCounter = in_array($method, [$labels['customTextSequential'], $labels['agentCustomTextSequential']], true);
+    if (!$sharedCounter && !in_array($method, [$labels['usernameSequential'], $labels['numericIdSequential']], true)) {
+        return;
+    }
+    $statement = $pdo->prepare("UPDATE user SET number_username = COALESCE(NULLIF(number_username, ''), 0) + ? WHERE id = ?");
+    $statement->execute([$count, $userId]);
+    clearSelectCache('user');
+    if ($sharedCounter) {
+        $statement = $pdo->prepare("UPDATE setting SET numbercount = COALESCE(NULLIF(numbercount, ''), 0) + ?");
+        $statement->execute([$count]);
+        clearSelectCache('setting');
+    }
+}
 function outputlink($text)
 {
     $ch = curl_init();
@@ -751,6 +896,35 @@ function outputlink($text)
 }
 function DirectPayment($order_id, $image = 'images.jpg')
 {
+    $payment = select("Payment_report", "*", "id_order", $order_id, "select", ['cache' => false]);
+    if (!$payment) {
+        return false;
+    }
+    $lock = acquireBotLock('payment-user', (string) $payment['id_user']);
+    if ($lock === null) {
+        if (PHP_SAPI !== 'cli') {
+            http_response_code(503);
+        }
+        return false;
+    }
+    try {
+        $payment = select("Payment_report", "*", "id_order", $order_id, "select", ['cache' => false]);
+        if (!$payment || in_array(strtolower($payment['payment_Status']), ['paid', 'reject'], true)) {
+            return false;
+        }
+        if (!select("user", "id", "id", $payment['id_user'], "select", ['cache' => false])) {
+            return false;
+        }
+        applyConfirmedPayment($payment, $image);
+        update("Payment_report", "payment_Status", "paid", "id", $payment['id']);
+        return true;
+    } finally {
+        releaseBotLock($lock);
+    }
+}
+
+function applyConfirmedPayment(array $Payment_report, $image)
+{
     global $pdo, $ManagePanel, $textbotlang, $keyboardextendfnished, $keyboard, $Confirm_pay, $from_id, $message_id;
     $buyreport = select("topicid", "idreport", "report", "buyreport", "select")['idreport'];
     $admin_ids = select("admin", "id_admin", null, null, "FETCH_COLUMN");
@@ -759,33 +933,37 @@ function DirectPayment($order_id, $image = 'images.jpg')
     $errorreport = select("topicid", "idreport", "report", "errorreport", "select")['idreport'];
     $porsantreport = select("topicid", "idreport", "report", "porsantreport", "select")['idreport'];
     $setting = select("setting", "*");
-    $Payment_report = select("Payment_report", "*", "id_order", $order_id, "select");
     $format_price_cart = number_format($Payment_report['price']);
-    $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select");
-    $steppay = explode("|", $Payment_report['id_invoice']);
-    update("user", "Processing_value", "0", "id", $Balance_id['id']);
-    update("user", "Processing_value_one", "0", "id", $Balance_id['id']);
-    update("user", "Processing_value_tow", "0", "id", $Balance_id['id']);
-    update("user", "Processing_value_four", "0", "id", $Balance_id['id']);
+    $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select", ['cache' => false]);
+    $steppay = explode("|", (string) $Payment_report['id_invoice']);
     if ($steppay[0] == "getconfigafterpay") {
-        $get_invoice = select("invoice", "*", "username", $steppay[1], "select");
-        $stmt = $pdo->prepare("SELECT * FROM product WHERE name_product = :name_product AND (Location = :Service_location  or Location = '/all')");
-        $stmt->bindParam(':name_product', $get_invoice['name_product'], PDO::PARAM_STR);
-        $stmt->bindParam(':Service_location', $get_invoice['Service_location'], PDO::PARAM_STR);
-        $stmt->execute();
-        $info_product = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($get_invoice['name_product'] == $textbotlang['extracted']['index_php']['customVolumeButton'] || $get_invoice['name_product'] == $textbotlang['extracted']['index_php']['customServiceButton']) {
+        $get_invoice = paymentInvoice($Payment_report, $steppay[1] ?? '', true);
+        $walletShare = $get_invoice ? max(0, $get_invoice['price_product'] - $Payment_report['price']) : 0;
+        if (!$get_invoice || strtolower($get_invoice['Status']) !== 'unpaid'
+            || $walletShare > max(0, $Balance_id['Balance'])) {
+            creditUnfulfilledPayment($Payment_report);
+            return;
+        }
+        if (in_array($get_invoice['name_product'], [
+            $textbotlang['users']['customSellVolume']['title'],
+            $textbotlang['extracted']['index_php']['customVolumeButton'],
+            $textbotlang['extracted']['index_php']['customServiceButton'],
+        ], true)) {
             $info_product['data_limit_reset'] = "no_reset";
             $info_product['Volume_constraint'] = $get_invoice['Volume'];
             $info_product['name_product'] = $textbotlang['users']['customSellVolume']['title'];
             $info_product['code_product'] = "customvolume";
             $info_product['Service_time'] = $get_invoice['Service_time'];
             $info_product['price_product'] = $get_invoice['price_product'];
+        } elseif (!empty($steppay[3])) {
+            $stmt = $pdo->prepare("SELECT * FROM product WHERE code_product = ?
+                AND Location IN (?, '/all') ORDER BY (Location = '/all'), id LIMIT 1");
+            $stmt->execute([rawurldecode($steppay[3]), $get_invoice['Service_location']]);
+            $info_product = $stmt->fetch(PDO::FETCH_ASSOC);
         } else {
-            $stmt = $pdo->prepare("SELECT * FROM product WHERE name_product = :name_product AND (Location = :Service_location  or Location = '/all')");
-            $stmt->bindParam(':name_product', $get_invoice['name_product'], PDO::PARAM_STR);
-            $stmt->bindParam(':Service_location', $get_invoice['Service_location'], PDO::PARAM_STR);
-            $stmt->execute();
+            $stmt = $pdo->prepare("SELECT * FROM product WHERE name_product = ? AND agent = ?
+                AND Location IN (?, '/all') ORDER BY (Location = '/all'), id LIMIT 1");
+            $stmt->execute([$get_invoice['name_product'], $Balance_id['agent'], $get_invoice['Service_location']]);
             $info_product = $stmt->fetch(PDO::FETCH_ASSOC);
         }
         $username_ac = $get_invoice['username'];
@@ -799,18 +977,25 @@ function DirectPayment($order_id, $image = 'images.jpg')
         $datac = array(
             'expire' => $timestamp,
             'data_limit' => $get_invoice['Volume'] * pow(1024, 3),
+            'invoice_id' => $get_invoice['id_invoice'],
             'from_id' => $Balance_id['id'],
             'username' => $Balance_id['username'],
             'type' => 'buy'
         );
-        $dataoutput = $ManagePanel->createUser($marzban_list_get['name_panel'], $info_product['code_product'], $username_ac, $datac);
-        if ($dataoutput['username'] == null) {
-            $dataoutput['msg'] = json_encode($dataoutput['msg']);
-            $balance = $Balance_id['Balance'] + $Payment_report['price'];
-            update("user", "Balance", $balance, "id", $Balance_id['id']);
+        if (!reserveWalletFunds($Balance_id['id'], $walletShare)) {
+            creditUnfulfilledPayment($Payment_report);
+            return;
+        }
+        $dataoutput = $marzban_list_get && $info_product
+            ? $ManagePanel->createUser($marzban_list_get['name_panel'], $info_product['code_product'], $username_ac, $datac)
+            : ['msg' => 'Panel or product no longer available'];
+        if (empty($dataoutput['username'])) {
+            $dataoutput['msg'] = json_encode($dataoutput['msg'] ?? '');
+            creditConfirmedPayment($Payment_report, $Payment_report['price'] + $walletShare);
+            $balance = select("user", "Balance", "id", $Balance_id['id'], "select", ['cache' => false])['Balance'];
             sendmessage($Balance_id['id'], $textbotlang['users']['sell']['errorConfig'], $keyboard, 'HTML');
             sendmessage($Balance_id['id'], sprintf($textbotlang['hardcoded']['serviceCreateFailedRefund'], $balance), $keyboard, 'HTML');
-            $texterros = sprintf($textbotlang['hardcoded']['configCreateError'], $dataoutput['msg'], $Balance_id['id'], $Balance_id['username'], $marzban_list_get['name_panel']);
+            $texterros = sprintf($textbotlang['hardcoded']['configCreateError'], $dataoutput['msg'], $Balance_id['id'], $Balance_id['username'], $get_invoice['Service_location']);
             if (strlen($setting['Channel_Report']) > 0) {
                 telegram('sendmessage', [
                     'chat_id' => $setting['Channel_Report'],
@@ -856,17 +1041,34 @@ function DirectPayment($order_id, $image = 'images.jpg')
             $textcreatuser = str_replace('{password}', $dataoutput['subscription_url'], $textcreatuser);
             update("invoice", "user_info", $dataoutput['subscription_url'], "id_invoice", $get_invoice['id_invoice']);
         }
-        sendMessageService($marzban_list_get, $dataoutput['configs'], $output_config_link, $dataoutput['username'], $Shoppinginfo, $textcreatuser, $get_invoice['id_invoice'], $get_invoice['id_user'], $image);
-        $partsdic = explode("_", $Balance_id['Processing_value_four'], $get_invoice['id_user']);
-        if ($partsdic[0] == "dis") {
-            $SellDiscountlimit = select("DiscountSell", "*", "codeDiscount", $partsdic[1], "select");
-            $value = intval($SellDiscountlimit['usedDiscount']) + 1;
-            update("DiscountSell", "usedDiscount", $value, "codeDiscount", $partsdic[1]);
+        $pdo->beginTransaction();
+        try {
+            $overpayment = $Payment_report['price'] - $get_invoice['price_product'];
+            if ($overpayment > 0) {
+                incrementUserBalance($Balance_id['id'], $overpayment);
+            }
+            update("invoice", "Status", "active", "id_invoice", $get_invoice['id_invoice']);
+            update("Payment_report", "payment_Status", "paid", "id", $Payment_report['id']);
+            $pdo->commit();
+        } catch (Throwable $error) {
+            $pdo->rollBack();
+            throw $error;
+        }
+        sendMessageService($marzban_list_get, $dataoutput['configs'] ?? [], $output_config_link, $dataoutput['username'], $Shoppinginfo, $textcreatuser, $get_invoice['id_invoice'], $get_invoice['id_user'], $image);
+        $discountCode = rawurldecode($steppay[2] ?? '');
+        if ($discountCode === '' && ($Balance_id['Processing_value_tow'] ?? '') === 'getconfigafterpay'
+            && ($Balance_id['Processing_value_one'] ?? '') === ($steppay[1] ?? '')
+            && str_starts_with($Balance_id['Processing_value_four'] ?? '', 'dis_')) {
+            $discountCode = substr($Balance_id['Processing_value_four'], 4);
+        }
+        if ($discountCode !== '') {
+            $stmt = $pdo->prepare("UPDATE DiscountSell SET usedDiscount = usedDiscount + 1 WHERE codeDiscount = ?");
+            $stmt->execute([$discountCode]);
             $stmt = $pdo->prepare("INSERT INTO Giftcodeconsumed (id_user,code) VALUES (:id_user,:code)");
             $stmt->bindParam(':id_user', $Balance_id['id']);
-            $stmt->bindParam(':code', $partsdic[1]);
+            $stmt->bindParam(':code', $discountCode);
             $stmt->execute();
-            $text_report = sprintf($textbotlang['hardcoded']['discountCodeUsedAdmin'], $Balance_id['username'], $Balance_id['id'], $partsdic[1]);
+            $text_report = sprintf($textbotlang['hardcoded']['discountCodeUsedAdmin'], $Balance_id['username'], $Balance_id['id'], $discountCode);
             if (strlen($setting['Channel_Report']) > 0) {
                 telegram('sendmessage', [
                     'chat_id' => $setting['Channel_Report'],
@@ -891,9 +1093,8 @@ function DirectPayment($order_id, $image = 'images.jpg')
                         $scorenew = $user_Balance['score'] + 2;
                         update("user", "score", $scorenew, "id", $Balance_id['affiliates']);
                     }
-                    $Balance_prim = $user_Balance['Balance'] + $result;
                     $dateacc = date('Y/m/d H:i:s');
-                    update("user", "Balance", $Balance_prim, "id", $Balance_id['affiliates']);
+                    incrementUserBalance($Balance_id['affiliates'], $result);
                     $result = number_format($result);
                     $textadd = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidUserFn'], $result);
                     $textreportport = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidLogFn'], $result, $Balance_id['affiliates'], $Balance_id['id'], $dateacc);
@@ -916,9 +1117,8 @@ function DirectPayment($order_id, $image = 'images.jpg')
                     $scorenew = $user_Balance['score'] + 2;
                     update("user", "score", $scorenew, "id", $Balance_id['affiliates']);
                 }
-                $Balance_prim = $user_Balance['Balance'] + $result;
                 $dateacc = date('Y/m/d H:i:s');
-                update("user", "Balance", $Balance_prim, "id", $Balance_id['affiliates']);
+                incrementUserBalance($Balance_id['affiliates'], $result);
                 $result = number_format($result);
                 $textadd = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidUserFn2'], $result);
                 $textreportport = sprintf($textbotlang['hardcoded']['affiliateCommissionPaidLogFn2'], $result, $Balance_id['affiliates'], $Balance_id['id'], $dateacc);
@@ -933,18 +1133,7 @@ function DirectPayment($order_id, $image = 'images.jpg')
                 sendmessage($Balance_id['affiliates'], $textadd, null, 'HTML');
             }
         }
-        if ($marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['customTextSequential'] || $marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['usernameSequential'] || $marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['numericIdSequential'] || $marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['agentCustomTextSequential']) {
-            $value = intval($Balance_id['number_username']) + 1;
-            update("user", "number_username", $value, "id", $Balance_id['id']);
-            if ($marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['customTextSequential'] || $marzban_list_get['MethodUsername'] == $textbotlang['keyboard']['agentCustomTextSequential']) {
-                $value = intval($setting['numbercount']) + 1;
-                update("setting", "numbercount", $value);
-            }
-        }
-        $Balance_prims = $Balance_id['Balance'] - $get_invoice['price_product'];
-        if ($Balance_prims <= 0)
-            $Balance_prims = 0;
-        update("user", "Balance", $Balance_prims, "id", $Balance_id['id']);
+        advanceUsernameCounters($marzban_list_get['MethodUsername'], $Balance_id['id']);
         $balanceformatsell = select("user", "Balance", "id", $get_invoice['id_user'], "select")['Balance'];
         $balanceformatsell = number_format($balanceformatsell, 0);
         $balancebefore = number_format($Balance_id['Balance'], 0);
@@ -975,31 +1164,28 @@ function DirectPayment($order_id, $image = 'images.jpg')
             $scorenew = $Balance_id['score'] + 1;
             update("user", "score", $scorenew, "id", $Balance_id['id']);
         }
-        update("invoice", "Status", "active", "username", $get_invoice['username']);
         if ($Payment_report['Payment_Method'] == "cart to cart" or $Payment_report['Payment_Method'] == "arze digital offline") {
-            update("invoice", "Status", "active", "id_invoice", $get_invoice['id_invoice']);
             $textconfrom = sprintf($textbotlang['hardcoded']['paymentConfirmedNewService'], $username_ac, $get_invoice['Service_location'], $Balance_id['id'], $Payment_report['id_order'], $Balance_id['username'], $Balance_id['Balance'], $format_price_cart, $Payment_report['dec_not_confirmed']);
             Editmessagetext($from_id, $message_id, $textconfrom, $Confirm_pay);
         }
     } elseif ($steppay[0] == "getextenduser") {
         $balanceformatsell = number_format(select("user", "Balance", "id", $Balance_id['id'], "select")['Balance'], 0);
-        $partsdic = explode("%", $steppay[1]);
-        $usernamepanel = $partsdic[0];
-        $sql = "SELECT * FROM service_other WHERE username = :username  AND value  LIKE CONCAT('%', :value, '%') AND id_user = :id_user ";
+        [$usernamepanel, $orderReference] = array_pad(explode("%", $steppay[1] ?? '', 2), 2, '');
+        $sql = "SELECT * FROM service_other WHERE username = :username AND id_user = :id_user
+            AND CASE WHEN JSON_VALID(value) THEN JSON_UNQUOTE(JSON_EXTRACT(value, '$.id_order')) END = :value";
         $stmt = $pdo->prepare($sql);
         $stmt->bindParam(':username', $usernamepanel, PDO::PARAM_STR);
-        $stmt->bindParam(':value', $partsdic[1], PDO::PARAM_STR);
+        $stmt->bindParam(':value', $orderReference, PDO::PARAM_STR);
         $stmt->bindParam(':id_user', $Balance_id['id']);
         $stmt->execute();
         $data_order = $stmt->fetch(PDO::FETCH_ASSOC);
-        $service_other = $data_order;
-        if ($service_other == false) {
-            sendmessage($Balance_id['id'], $textbotlang['hardcoded']['renewGenericError'], $keyboard, 'HTML');
+        $nameloc = paymentInvoice($Payment_report, $usernamepanel);
+        if (!$data_order || !$nameloc || strtolower($data_order['status']) !== 'unpaid') {
+            creditUnfulfilledPayment($Payment_report);
             return;
         }
-        $service_other = json_decode($service_other['value'], true);
+        $service_other = json_decode($data_order['value'], true);
         $codeproduct = $service_other['code_product'];
-        $nameloc = select("invoice", "*", "username", $usernamepanel, "select");
         $marzban_list_get = select("marzban_panel", "*", "name_panel", $nameloc['Service_location'], "select");
         if ($codeproduct == "custom_volume") {
             $prodcut['code_product'] = "custom_volume";
@@ -1008,22 +1194,21 @@ function DirectPayment($order_id, $image = 'images.jpg')
             $prodcut['Service_time'] = $service_other['Service_time'];
             $prodcut['Volume_constraint'] = $service_other['volumebuy'];
         } else {
-            $stmt = $pdo->prepare("SELECT * FROM product WHERE (Location = '{$nameloc['Service_location']}' OR Location = '/all') AND agent= '{$Balance_id['agent']}' AND code_product = '$codeproduct'");
-            $stmt->execute();
+            $stmt = $pdo->prepare("SELECT * FROM product WHERE Location IN (?, '/all') AND agent = ? AND code_product = ?");
+            $stmt->execute([$nameloc['Service_location'], $Balance_id['agent'], $codeproduct]);
             $prodcut = $stmt->fetch(PDO::FETCH_ASSOC);
         }
-        if ($nameloc['name_product'] == $textbotlang['hardcoded']['testServiceNameFn']) {
-            update("invoice", "name_product", $prodcut['name_product'], "id_invoice", $nameloc['id_invoice']);
-            update("invoice", "price_product", $prodcut['price_product'], "id_invoice", $nameloc['id_invoice']);
+        $walletShare = max(0, ($service_other['total_price'] ?? $data_order['price']) - $Payment_report['price']);
+        if (!$marzban_list_get || !$prodcut || !reserveWalletFunds($Balance_id['id'], $walletShare)) {
+            creditUnfulfilledPayment($Payment_report);
+            return;
         }
         $dateacc = date('Y/m/d H:i:s');
         $DataUserOut = $ManagePanel->DataUser($nameloc['Service_location'], $nameloc['username']);
-        $Balance_Low_user = 0;
-        update("user", "Balance", $Balance_Low_user, "id", $Balance_id['id']);
         $extend = $ManagePanel->extend($marzban_list_get['Methodextend'], $prodcut['Volume_constraint'], $prodcut['Service_time'], $nameloc['username'], $prodcut['code_product'], $marzban_list_get['code_panel']);
         if ($extend['status'] == false) {
-            $balance = $Balance_id['Balance'] + $Payment_report['price'];
-            update("user", "Balance", $balance, "id", $Balance_id['id']);
+            creditConfirmedPayment($Payment_report, $Payment_report['price'] + $walletShare);
+            $balance = select("user", "Balance", "id", $Balance_id['id'], "select", ['cache' => false])['Balance'];
             sendmessage($Balance_id['id'], $textbotlang['users']['sell']['errorConfig'], $keyboard, 'HTML');
             sendmessage($Balance_id['id'], sprintf($textbotlang['hardcoded']['serviceRenewFailedRefund'], $balance), $keyboard, 'HTML');
             $extend['msg'] = json_encode($extend['msg']);
@@ -1040,6 +1225,10 @@ function DirectPayment($order_id, $image = 'images.jpg')
             return;
         }
 
+        if ($nameloc['name_product'] == $textbotlang['hardcoded']['testServiceNameFn']) {
+            update("invoice", "name_product", $prodcut['name_product'], "id_invoice", $nameloc['id_invoice']);
+            update("invoice", "price_product", $prodcut['price_product'], "id_invoice", $nameloc['id_invoice']);
+        }
         update("service_other", "output", json_encode($extend), "id", $data_order['id']);
         update("service_other", "status", "paid", "id", $data_order['id']);
         $partsdic = explode("_", $Balance_id['Processing_value_four']);
@@ -1106,16 +1295,18 @@ function DirectPayment($order_id, $image = 'images.jpg')
             Editmessagetext($from_id, $message_id, $textconfrom, $Confirm_pay);
         }
     } elseif ($steppay[0] == "getextravolumeuser") {
-        $steppay = explode("%", $steppay[1]);
-        $volume = $steppay[1];
-        $nameloc = select("invoice", "*", "username", $steppay[0], "select");
-        $marzban_list_get = select("marzban_panel", "*", "name_panel", $nameloc['Service_location'], "select");
-        $Balance_Low_user = 0;
-        $inboundid = $marzban_list_get['inboundid'];
-        if ($nameloc['inboundid'] != null) {
-            $inboundid = $nameloc['inboundid'];
+        $steppay = explode("%", $steppay[1] ?? '');
+        $volume = $steppay[1] ?? null;
+        $nameloc = paymentInvoice($Payment_report, $steppay[0]);
+        $marzban_list_get = $nameloc ? select("marzban_panel", "*", "name_panel", $nameloc['Service_location'], "select") : false;
+        $rates = json_decode($marzban_list_get['priceextravolume'] ?? '{}', true);
+        $total = $steppay[2] ?? (float) $volume * ($rates[$Balance_id['agent']] ?? 0) * (1 - $Balance_id['pricediscount'] / 100);
+        $walletShare = max(0, (float) $total - $Payment_report['price']);
+        if (!$marzban_list_get || !is_numeric($volume) || $volume <= 0 || $total <= 0
+            || !reserveWalletFunds($Balance_id['id'], $walletShare)) {
+            creditUnfulfilledPayment($Payment_report);
+            return;
         }
-        update("user", "Balance", $Balance_Low_user, "id", $Balance_id['id']);
         $DataUserOut = $ManagePanel->DataUser($nameloc['Service_location'], $steppay[0]);
         $data_for_database = json_encode(array(
             'volume_value' => $volume,
@@ -1126,6 +1317,7 @@ function DirectPayment($order_id, $image = 'images.jpg')
         $type = "extra_user";
         $extra_volume = $ManagePanel->extra_volume($nameloc['username'], $marzban_list_get['code_panel'], $volume);
         if ($extra_volume['status'] == false) {
+            creditUnfulfilledPayment($Payment_report, $walletShare);
             $extra_volume['msg'] = json_encode($extra_volume['msg']);
             $textreports = sprintf($textbotlang['hardcoded']['extraVolumeErrorFn'], $marzban_list_get['name_panel'], $nameloc['username'], $extra_volume['msg']);
             sendmessage($nameloc['id_user'], $textbotlang['extracted']['index_php']['extraVolumeServiceError'], null, 'HTML');
@@ -1179,16 +1371,18 @@ function DirectPayment($order_id, $image = 'images.jpg')
             ]);
         }
     } elseif ($steppay[0] == "getextratimeuser") {
-        $steppay = explode("%", $steppay[1]);
-        $tmieextra = $steppay[1];
-        $nameloc = select("invoice", "*", "username", $steppay[0], "select");
-        $marzban_list_get = select("marzban_panel", "*", "name_panel", $nameloc['Service_location'], "select");
-        $Balance_Low_user = 0;
-        $inboundid = $marzban_list_get['inboundid'];
-        if ($nameloc['inboundid'] != false) {
-            $inboundid = $nameloc['inboundid'];
+        $steppay = explode("%", $steppay[1] ?? '');
+        $tmieextra = $steppay[1] ?? null;
+        $nameloc = paymentInvoice($Payment_report, $steppay[0]);
+        $marzban_list_get = $nameloc ? select("marzban_panel", "*", "name_panel", $nameloc['Service_location'], "select") : false;
+        $rates = json_decode($marzban_list_get['priceextratime'] ?? '{}', true);
+        $total = $steppay[2] ?? (float) $tmieextra * ($rates[$Balance_id['agent']] ?? 0) * (1 - $Balance_id['pricediscount'] / 100);
+        $walletShare = max(0, (float) $total - $Payment_report['price']);
+        if (!$marzban_list_get || !is_numeric($tmieextra) || $tmieextra <= 0 || $total <= 0
+            || !reserveWalletFunds($Balance_id['id'], $walletShare)) {
+            creditUnfulfilledPayment($Payment_report);
+            return;
         }
-        update("user", "Balance", $Balance_Low_user, "id", $nameloc['id_user']);
         $DataUserOut = $ManagePanel->DataUser($nameloc['Service_location'], $steppay[0]);
         $data_for_database = json_encode(array(
             'day' => $tmieextra,
@@ -1201,6 +1395,7 @@ function DirectPayment($order_id, $image = 'images.jpg')
         $day = floor($timeservice / 86400);
         $extra_time = $ManagePanel->extra_time($nameloc['username'], $marzban_list_get['code_panel'], $tmieextra);
         if ($extra_time['status'] == false) {
+            creditUnfulfilledPayment($Payment_report, $walletShare);
             $extra_time['msg'] = json_encode($extra_time['msg']);
             $textreports = sprintf($textbotlang['hardcoded']['extraTimeErrorFn'], $marzban_list_get['name_panel'], $nameloc['username'], $extra_time['msg']);
             sendmessage($from_id, $textbotlang['extracted']['index_php']['extraVolumeServiceError'], null, 'HTML');
@@ -1253,9 +1448,7 @@ function DirectPayment($order_id, $image = 'images.jpg')
             ]);
         }
     } else {
-        $Balance_confrim = intval($Balance_id['Balance']) + intval($Payment_report['price']);
-        update("user", "Balance", $Balance_confrim, "id", $Payment_report['id_user']);
-        update("Payment_report", "payment_Status", "paid", "id_order", $Payment_report['id_order']);
+        creditConfirmedPayment($Payment_report, $Payment_report['price']);
         $Payment_report['price'] = number_format($Payment_report['price'], 0);
         $format_price_cart = $Payment_report['price'];
         if ($Payment_report['Payment_Method'] == "cart to cart" or $Payment_report['Payment_Method'] == "arze digital offline") {
@@ -1763,51 +1956,50 @@ function sendMessageService($panel_info, $config, $sub_link, $username_service, 
     if (!check_active_btn($setting['keyboardmain'], "text_help"))
         $reply_markup = null;
     $user_id = $user_id == null ? $from_id : $user_id;
-    $STATUS_SEND_MESSAGE_PHOTO = $panel_info['config'] == "onconfig" && count($config) != 1 ? false : true;
-    $out_put_qrcode = "";
-    if ($panel_info['type'] == "Manualsale" || $panel_info['type'] == "ibsng" || $panel_info['type'] == "mikrotik") {
+    $config = is_array($config) ? array_values($config) : [];
+    $wireguard = $panel_info['type'] === 'WGDashboard';
+    $qrContent = $panel_info['sublink'] === 'onsublink' ? (string) $sub_link : '';
+    if ($qrContent === '' && $panel_info['config'] === 'onconfig' && count($config) === 1) {
+        $qrContent = $config[0];
     }
-    if ($panel_info['sublink'] == "onsublink" && $panel_info['config']) {
-        $out_put_qrcode = $sub_link;
-    } elseif ($panel_info['sublink'] == "onsublink") {
-        $out_put_qrcode = $sub_link;
-    } elseif ($panel_info['config'] == "onconfig") {
-        $out_put_qrcode = $config[0];
-    }
-    if ($STATUS_SEND_MESSAGE_PHOTO) {
-        if ($panel_info['type'] == "WGDashboard") {
-            $urlimage = "{$panel_info['inboundid']}_{$invoice_id}.conf";
-            file_put_contents($urlimage, $sub_link);
-            telegram('senddocument', [
-                'chat_id' => $user_id,
-                'document' => new CURLFile($urlimage),
-                'reply_markup' => $reply_markup,
-                'caption' => $caption,
-                'parse_mode' => "HTML",
-            ]);
-            unlink($urlimage);
-        } else {
-            $urlimage = "$user_id$invoice_id.png";
-            $qrCode = createqrcode($out_put_qrcode);
-            file_put_contents($urlimage, $qrCode->getString());
-            addBackgroundImage($urlimage, $qrCode, $image);
-            telegram('sendphoto', [
-                'chat_id' => $user_id,
-                'photo' => new CURLFile($urlimage),
-                'reply_markup' => $reply_markup,
-                'caption' => $caption,
-                'parse_mode' => "HTML",
-            ]);
-            unlink($urlimage);
-        }
-    } else {
-        sendmessage($user_id, $caption, $reply_markup, 'HTML');
-    }
-    if ($panel_info['config'] == "onconfig" && $setting['status_keyboard_config'] == "1") {
-        if (is_array($config)) {
-            sendmessage($user_id, $textbotlang['hardcoded']['getConfigHint'], keyboard_config($config, $invoice_id, false), 'HTML');
+    $response = [];
+    if (($wireguard && $sub_link !== '') || (!$wireguard && $qrContent !== '' && count($config) <= 1)) {
+        $file = tempnam(sys_get_temp_dir(), 'mirza-delivery-');
+        if ($file !== false) {
+            try {
+                $payload = [
+                    'chat_id' => $user_id,
+                    'reply_markup' => $reply_markup,
+                    'caption' => $caption,
+                    'parse_mode' => 'HTML',
+                ];
+                if ($wireguard) {
+                    if (file_put_contents($file, $sub_link) !== false) {
+                        $payload['document'] = new CURLFile($file, 'text/plain', "{$panel_info['inboundid']}_{$invoice_id}.conf");
+                        $response = telegram('senddocument', $payload);
+                    }
+                } else {
+                    $qrCode = createqrcode($qrContent);
+                    if (file_put_contents($file, $qrCode->getString()) !== false) {
+                        addBackgroundImage($file, $qrCode, $image);
+                        $payload['photo'] = new CURLFile($file, 'image/png', 'service.png');
+                        $response = telegram('sendphoto', $payload);
+                    }
+                }
+            } catch (Throwable $error) {
+                error_log('Could not prepare the service delivery attachment.');
+            } finally {
+                unlink($file);
+            }
         }
     }
+    if (empty($response['ok'])) {
+        $response = sendmessage($user_id, $caption, $reply_markup, 'HTML');
+    }
+    if ($panel_info['config'] == "onconfig" && $setting['status_keyboard_config'] == "1" && $config !== []) {
+        sendmessage($user_id, $textbotlang['hardcoded']['getConfigHint'], keyboard_config($config, $invoice_id, false), 'HTML');
+    }
+    return !empty($response['ok']);
 }
 function isValidInvitationCode($setting, $fromId, $verfy_status)
 {

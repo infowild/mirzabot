@@ -36,7 +36,11 @@ class ManagePanel
             return $Output;
         }
         if ($Get_Data_Panel['subvip'] == "onsubvip") {
-            $inoice = select("invoice", "*", "username", $usernameC, "select");
+            if (isset($Data_Config['invoice_id'])) {
+                $inoice = select("invoice", "*", "id_invoice", $Data_Config['invoice_id'], "select", ['cache' => false]);
+            } else {
+                $inoice = select("invoice", "*", "username", $usernameC, "select");
+            }
         } else {
             $inoice = false;
         }
@@ -259,15 +263,27 @@ class ManagePanel
                 }
             }
         } elseif ($Get_Data_Panel['type'] == "Manualsale") {
-            $statement = $pdo->prepare("SELECT * FROM manualsell WHERE codepanel = :code_panel AND status = 'active' AND codeproduct = '$code_product' ORDER BY RAND() LIMIT 1");
-            $statement->execute(array(':code_panel' => $Get_Data_Panel['code_panel']));
-            $configman = $statement->fetch(PDO::FETCH_ASSOC);
-            $Output['status'] = 'successful';
-            $Output['username'] = $usernameC;
-            $Output['subscription_url'] = $configman['contentrecord'];
-            $Output['configs'] = "";
-            update("manualsell", "status", "selled", "id", $configman['id']);
-            update("manualsell", "username", $usernameC, "id", $configman['id']);
+            $available = $pdo->prepare("SELECT id, contentrecord FROM manualsell
+                WHERE codepanel = ? AND codeproduct = ? AND status = 'active'
+                AND contentrecord IS NOT NULL AND contentrecord <> '' ORDER BY RAND() LIMIT 1");
+            $claim = $pdo->prepare("UPDATE manualsell SET status = 'selled', username = ?
+                WHERE id = ? AND codepanel = ? AND codeproduct = ? AND status = 'active' AND contentrecord = ?");
+            do {
+                $available->execute([$Get_Data_Panel['code_panel'], $code_product]);
+                $config = $available->fetch(PDO::FETCH_ASSOC);
+                $available->closeCursor();
+                if (!$config) {
+                    return ['status' => 'Unsuccessful', 'msg' => 'No manual configuration in stock'];
+                }
+                $claim->execute([$usernameC, $config['id'], $Get_Data_Panel['code_panel'], $code_product, $config['contentrecord']]);
+            } while ($claim->rowCount() !== 1);
+            clearSelectCache('manualsell');
+            return [
+                'status' => 'successful',
+                'username' => $usernameC,
+                'subscription_url' => $config['contentrecord'],
+                'configs' => [],
+            ];
         } elseif ($Get_Data_Panel['type'] == "WGDashboard") {
             $data_limit = round($data_limit / (1024 * 1024 * 1024), 2);
             $data_Output = addpear($Get_Data_Panel['name_panel'], $usernameC);
@@ -675,11 +691,16 @@ class ManagePanel
                 );
             }
         } elseif ($Get_Data_Panel['type'] == "Manualsale") {
-            $stmt = $pdo->prepare("SELECT * FROM manualsell WHERE username = :username");
-            $stmt->bindParam(':username', $username);
-            $stmt->execute();
-            $configman = $stmt->fetch(PDO::FETCH_ASSOC);
-            $service = select("invoice", "*", "username", $username, "select");
+            $stmt = $pdo->prepare("SELECT invoice.Status, invoice.username, invoice.time_sell, manualsell.contentrecord
+                FROM invoice JOIN manualsell ON manualsell.username = invoice.username
+                WHERE invoice.username = ? AND invoice.Service_location = ?
+                AND manualsell.codepanel = ? AND manualsell.status = 'selled' LIMIT 2");
+            $stmt->execute([$username, $name_panel, $Get_Data_Panel['code_panel']]);
+            $services = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            if (count($services) !== 1) {
+                return ['status' => 'Unsuccessful', 'msg' => 'Manual configuration not found or ambiguous'];
+            }
+            $service = $services[0];
             $Output = array(
                 'status' => $service['Status'],
                 'username' => $service['username'],
@@ -688,7 +709,7 @@ class ManagePanel
                 'online_at' => null,
                 'used_traffic' => null,
                 'links' => [],
-                'subscription_url' => $configman['contentrecord'],
+                'subscription_url' => $service['contentrecord'],
                 'sub_updated_at' => null,
                 'sub_last_user_agent' => null,
                 'uuid' => null
@@ -1103,6 +1124,7 @@ class ManagePanel
     }
     function RemoveUser($name_panel, $username)
     {
+        global $pdo;
         $Output = array();
         $Get_Data_Panel = select("marzban_panel", "*", "name_panel", $name_panel, "select");
         if ($Get_Data_Panel['type'] == "marzban") {
@@ -1189,7 +1211,9 @@ class ManagePanel
                 'msg' => ""
             );
         } elseif ($Get_Data_Panel['type'] == "Manualsale") {
-            update("manualsell", "status", "delete", "username", $username);
+            $stmt = $pdo->prepare("UPDATE manualsell SET status = 'delete' WHERE username = ? AND codepanel = ? AND status = 'selled'");
+            $stmt->execute([$username, $Get_Data_Panel['code_panel']]);
+            clearSelectCache('manualsell');
             $Output = array(
                 'status' => 'successful',
                 'username' => $username,

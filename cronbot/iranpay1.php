@@ -20,14 +20,14 @@ while ($Payment_report = mysqli_fetch_assoc($list_service)) {
     if(!is_array($StatusPayment))continue;
     if(!$StatusPayment['success'])continue;
     if($StatusPayment['data']['status'] != "approved")continue;
-    update("Payment_report","dec_not_confirmed",json_encode($StatusPayment['data']),"id_order",$Payment_report['id_order']);
-    DirectPayment($Payment_report['id_order']);
+    if (!DirectPayment($Payment_report['id_order'])) {
+        continue;
+    }
     $pricecashback = select("PaySetting", "ValuePay", "NamePay", "chashbackiranpay1","select")['ValuePay'];
     $Balance_id = select("user","*","id",$Payment_report['id_user'],"select");
     if($pricecashback != "0"){
         $result = ($Payment_report['price'] * $pricecashback) / 100;
-        $Balance_confrim = intval($Balance_id['Balance']) +$result ;
-        update("user","Balance",$Balance_confrim, "id",$Balance_id['id']); 
+        incrementUserBalance($Balance_id['id'], $result);
         $text_report = sprintf($textbotlang['hardcoded']['iranpayGiftDepositNotice'], $result);
         sendmessage($Balance_id['id'], $text_report, null, 'HTML');
     }
@@ -41,6 +41,5 @@ while ($Payment_report = mysqli_fetch_assoc($list_service)) {
         ]);
     }
         update("Payment_report","dec_not_confirmed",json_encode($StatusPayment),"id_order",$Payment_report['id_order']);
-        update("Payment_report","payment_Status","paid","id_order",$Payment_report['id_order']);
 
 }
