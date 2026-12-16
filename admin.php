@@ -6062,12 +6062,7 @@ if ($datain == "settimecornremove" && $adminrulecheck['rule'] == "administrator"
     outtypepanel($typepanel['type'], $textbotlang['Admin']['algorithmExtend']['saveData']);
     step('home', $from_id);
 } elseif ($text == $textbotlang['keyboard']['autoConfirmReceipt'] && $adminrulecheck['rule'] == "administrator") {
-    $paymentverify = select("PaySetting", "ValuePay", "NamePay", "autoconfirmcart", "select")['ValuePay'];
-    if ($paymentverify == "onauto") {
-        sendmessage($from_id, $textbotlang['Admin']['adminphp']['err_confirm_2'], null, 'HTML');
-        return;
-    }
-    $PaySetting = select("PaySetting", "ValuePay", "NamePay", "statuscardautoconfirm", "select")['ValuePay'];
+    $PaySetting = getPaySettingValue('statuscardautoconfirm', 'offautoconfirm');
     $card_Status_auto = json_encode([
         'inline_keyboard' => [
             [
@@ -6077,10 +6072,15 @@ if ($datain == "settimecornremove" && $adminrulecheck['rule'] == "administrator"
     ]);
     sendmessage($from_id, $textbotlang['Admin']['Status']['autoConfirmCard'], $card_Status_auto, 'HTML');
 } elseif ($datain == "onautoconfirm" && $adminrulecheck['rule'] == "administrator") {
-    update("PaySetting", "ValuePay", "offautoconfirm", "NamePay", "statuscardautoconfirm");
+    if (!setAutomaticReceiptMode('sms', false)) {
+        return;
+    }
     Editmessagetext($from_id, $message_id, $textbotlang['Admin']['Status']['autoConfirmOff'], null);
 } elseif ($datain == "offautoconfirm" && $adminrulecheck['rule'] == "administrator") {
-    update("PaySetting", "ValuePay", "onautoconfirm", "NamePay", "statuscardautoconfirm");
+    if (!setAutomaticReceiptMode('sms', true)) {
+        sendmessage($from_id, $textbotlang['Admin']['adminphp']['err_confirm_2'], null, 'HTML');
+        return;
+    }
     Editmessagetext($from_id, $message_id, $textbotlang['Admin']['Status']['autoConfirmOn'], null);
 } elseif ($text == "/token") {
     $secret_key = select("admin", "*", "id_admin", $from_id, "select");
@@ -8345,9 +8345,17 @@ if ($datain == "settimecornremove" && $adminrulecheck['rule'] == "administrator"
     step("home", $from_id);
     update("setting", "agentreqprice", $text, null, null);
 } elseif ($text == $textbotlang['keyboard']['autoConfirmNoCheck'] && $adminrulecheck['rule'] == "administrator") {
-    $paymentverify = select("PaySetting", "ValuePay", "NamePay", "statuscardautoconfirm", "select")['ValuePay'];
-    if ($paymentverify == "onautoconfirm") {
-        sendmessage($from_id, $textbotlang['Admin']['adminphp']['err_confirm_3'], null, 'HTML');
+    $paymentverify = getPaySettingValue('autoconfirmcart', 'offauto');
+    $keyboardverify = json_encode([
+        'inline_keyboard' => [
+            [
+                ['text' => $paymentverify, 'callback_data' => $paymentverify],
+            ],
+        ]
+    ]);
+    sendmessage($from_id, $textbotlang['Admin']['adminphp']['ask_card_bot_time_enable'], $keyboardverify, 'HTML');
+} elseif ($datain == "onauto" && $adminrulecheck['rule'] == "administrator") {
+    if (!setAutomaticReceiptMode('timer', false)) {
         return;
     }
     $paymentverify = select("PaySetting", "ValuePay", "NamePay", "autoconfirmcart", "select")['ValuePay'];
@@ -8358,20 +8366,12 @@ if ($datain == "settimecornremove" && $adminrulecheck['rule'] == "administrator"
             ],
         ]
     ]);
-    sendmessage($from_id, $textbotlang['Admin']['adminphp']['ask_card_bot_time_enable'], $keyboardverify, 'HTML');
-} elseif ($datain == "onauto") {
-    update("PaySetting", "ValuePay", "offauto", "NamePay", "autoconfirmcart");
-    $paymentverify = select("PaySetting", "ValuePay", "NamePay", "autoconfirmcart", "select")['ValuePay'];
-    $keyboardverify = json_encode([
-        'inline_keyboard' => [
-            [
-                ['text' => $paymentverify, 'callback_data' => $paymentverify],
-            ],
-        ]
-    ]);
     Editmessagetext($from_id, $message_id, $textbotlang['Admin']['adminphp']['btn_20'], $keyboardverify);
-} elseif ($datain == "offauto") {
-    update("PaySetting", "ValuePay", "onauto", "NamePay", "autoconfirmcart");
+} elseif ($datain == "offauto" && $adminrulecheck['rule'] == "administrator") {
+    if (!setAutomaticReceiptMode('timer', true)) {
+        sendmessage($from_id, $textbotlang['Admin']['adminphp']['err_confirm_3'], null, 'HTML');
+        return;
+    }
     $paymentverify = select("PaySetting", "ValuePay", "NamePay", "autoconfirmcart", "select")['ValuePay'];
     $keyboardverify = json_encode([
         'inline_keyboard' => [
@@ -10593,11 +10593,11 @@ if ($datain == "settimecornday" && $adminrulecheck['rule'] == "administrator") {
     update("app", "link", $text, "name", $userdata['nameapp']);
 } elseif ($datain == "nowpaymentsetting") {
     sendmessage($from_id, $textbotlang['users']['selectoption'], $nowpayment_setting_keyboard, 'HTML');
-} elseif ($text == $textbotlang['keyboard']['autoConfirmNoCheckTime']) {
+} elseif ($text == $textbotlang['keyboard']['autoConfirmNoCheckTime'] && $adminrulecheck['rule'] == "administrator") {
     sendmessage($from_id, sprintf($textbotlang['Admin']['adminphp']['ask_send_time_confirm'], $setting['timeauto_not_verify']), $backadmin, 'HTML');
     step("gettimeauto", $from_id);
-} elseif ($user['step'] == "gettimeauto") {
-    if (!is_numeric($text)) {
+} elseif ($user['step'] == "gettimeauto" && $adminrulecheck['rule'] == "administrator") {
+    if (!is_numeric($text) || !is_finite((float) $text) || $text < 0) {
         sendmessage($from_id, $textbotlang['Admin']['agent']['invalidValue'], $backadmin, 'HTML');
         return;
     }

@@ -17,15 +17,19 @@ use Endroid\QrCode\Label\LabelAlignment;
 use Endroid\QrCode\RoundBlockSizeMode;
 use Endroid\QrCode\Writer\PngWriter;
 
-$PaySetting = mysqli_fetch_assoc(mysqli_query($connect, "SELECT (ValuePay) FROM PaySetting WHERE NamePay = 'statuscardautoconfirm'"))['ValuePay'];
-if($PaySetting == "onautoconfirm"){
-$name_post = array_keys($_POST);
-$name_post = array_map('htmlspecialchars', $name_post);
-$name_post = preg_split("/_+/", $name_post[0], -1);
-$secret_key = select("admin", "*", "password", base64_decode($name_post[0]), "count");
-if($secret_key == 0)return;
-$name_bank = $name_post[1];
-$valuepost = $_POST["{$name_post[0]}_$name_bank"];
+if (automaticReceiptMode() !== 'sms') {
+    return;
+}
+$field = array_key_first($_POST);
+if (!is_string($field) || !is_string($_POST[$field])) {
+    return;
+}
+[$encodedKey, $name_bank] = array_pad(explode('_', $field, 2), 2, '');
+$key = base64_decode($encodedKey, true);
+if ($key === false || $key === '' || $name_bank === '' || !select("admin", "*", "password", $key, "count")) {
+    return;
+}
+$valuepost = $_POST[$field];
 $setting = mysqli_fetch_assoc(mysqli_query($connect, "SELECT * FROM setting"));
 $admin_ids = array_column(mysqli_fetch_all(mysqli_query($connect, "SELECT (id_admin) FROM admin"), MYSQLI_ASSOC), 'id_admin');
 if($name_bank == 'blu'){
@@ -105,17 +109,9 @@ if (isset($amountInteger) && $amountInteger > 0 && floor($amountInteger) == $amo
     $Balance_id = mysqli_fetch_assoc(mysqli_query($connect, "SELECT * FROM user WHERE id = '{$Payment_report['id_user']}' LIMIT 1"));
     $textbotlang = languagechange();
 
-    if ($Payment_report['payment_Status'] == "paid" || $Payment_report['payment_Status'] == "reject") {
-        telegram('answerCallbackQuery', array(
-            'callback_query_id' => $callback_query_id,
-            'text' => $textbotlang['Admin']['Payment']['reviewedPayment'],
-            'show_alert' => true,
-            'cache_time' => 5,
-        ));
-        return;}
-        if (!DirectPayment($order_id,"../images.jpg")) {
-            return;
-        }
+    if (!DirectPayment($order_id, __DIR__ . '/../images.jpg', 'sms')) {
+        return;
+    }
     $balanceformatsell = number_format(mysqli_fetch_assoc(mysqli_query($connect, "SELECT (Balance) FROM user WHERE id = '{$Payment_report['id_user']}' LIMIT 1"))['Balance'], 0);
     $paymentreports = select("topicid","idreport","report","paymentreport","select")['idreport'];
     $text_report = sprintf($textbotlang['paymentGateway']['reportCard'], $Payment_report['price'], $Balance_id['id'], $Balance_id['username'], $balanceformatsell, $order_id);
@@ -127,5 +123,4 @@ if (isset($amountInteger) && $amountInteger > 0 && floor($amountInteger) == $amo
         'parse_mode' => "HTML"
         ]);
     }
-}
 }

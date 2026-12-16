@@ -4600,7 +4600,7 @@ if ($user['step'] == "createusertest" || preg_match('/locationtest_(.*)/', $data
     step('get_step_payment', $from_id);
 } elseif ($user['step'] == "get_step_payment") {
     if ($datain == "cart_to_offline") {
-        $PaySetting = select("PaySetting", "ValuePay", "NamePay", "statuscardautoconfirm", "select")['ValuePay'];
+        $smsConfirmationEnabled = automaticReceiptMode() === 'sms';
         $checkpay = mysqli_query($connect, "SELECT * FROM Payment_report WHERE id = '$from_id' AND payment_Status = 'Unpaid'");
         if (mysqli_num_rows($checkpay) != 0) {
             sendmessage($from_id, $textbotlang['Admin']['SettingPayment']['isSetPay'], null, 'HTML');
@@ -4632,7 +4632,7 @@ if ($user['step'] == "createusertest" || preg_match('/locationtest_(.*)/', $data
         $PaySettingname = $card_info['namecard'];
         mysqli_free_result($cardQuery);
         $price_copy = $user['Processing_value'];
-        if ($PaySetting == "onautoconfirm") {
+        if ($smsConfirmationEnabled) {
             $cardAmountLock = acquireBotLock('payment', 'card-amount');
             if ($cardAmountLock === null) {
                 http_response_code(503);

@@ -522,6 +522,72 @@ function getPaySettingValue($name, $default = null)
 
     return $result['ValuePay'];
 }
+
+function automaticReceiptMode(): ?string
+{
+    global $pdo;
+    $settings = $pdo->query("SELECT NamePay, ValuePay FROM PaySetting
+        WHERE NamePay IN ('statuscardautoconfirm', 'autoconfirmcart')")->fetchAll(PDO::FETCH_KEY_PAIR);
+    $sms = $settings['statuscardautoconfirm'] ?? null;
+    $timer = $settings['autoconfirmcart'] ?? null;
+    if ($sms === 'onautoconfirm' && $timer === 'offauto') {
+        return 'sms';
+    }
+    if ($timer === 'onauto' && $sms === 'offautoconfirm') {
+        return 'timer';
+    }
+    return null;
+}
+
+function setAutomaticReceiptMode(string $mode, bool $enabled): bool
+{
+    [$name, $on, $off, $other, $otherOff] = match ($mode) {
+        'sms' => ['statuscardautoconfirm', 'onautoconfirm', 'offautoconfirm', 'autoconfirmcart', 'offauto'],
+        'timer' => ['autoconfirmcart', 'onauto', 'offauto', 'statuscardautoconfirm', 'offautoconfirm'],
+    };
+    $lock = acquireBotLock('payment', 'receipt-auto-mode');
+    if ($lock === null) {
+        http_response_code(503);
+        return false;
+    }
+    try {
+        $otherSetting = select('PaySetting', 'ValuePay', 'NamePay', $other, 'select', ['cache' => false]);
+        if ($enabled && ($otherSetting['ValuePay'] ?? null) !== $otherOff) {
+            return false;
+        }
+        update('PaySetting', 'ValuePay', $enabled ? $on : $off, 'NamePay', $name);
+        return true;
+    } finally {
+        releaseBotLock($lock);
+    }
+}
+
+function canAutomaticallyConfirmReceipt(array $payment, string $mode): bool
+{
+    if (($payment['bottype'] ?? null) !== null) {
+        return false;
+    }
+    $status = strtolower($payment['payment_Status']);
+    if ($mode === 'sms') {
+        return $payment['Payment_Method'] === 'cart to cart' && in_array($status, ['unpaid', 'waiting'], true);
+    }
+    if ($mode !== 'timer' || $status !== 'waiting'
+        || !in_array($payment['Payment_Method'], ['cart to cart', 'arze digital offline'], true)) {
+        return false;
+    }
+    $setting = select('setting', '*', null, null, 'select', ['cache' => false]);
+    $delay = $setting['timeauto_not_verify'] ?? null;
+    $receivedAt = strtotime($payment['at_updated'] ?? '');
+    if (($setting['Bot_Status'] ?? null) !== 'botstatuson' || !is_numeric($delay) || $delay < 0 || $receivedAt === false) {
+        return false;
+    }
+    $age = time() - $receivedAt;
+    $exceptionSetting = select('PaySetting', 'ValuePay', 'NamePay', 'Exception_auto_cart', 'select', ['cache' => false]);
+    $exceptions = json_decode($exceptionSetting['ValuePay'] ?? '[]', true);
+    return is_array($exceptions) && !in_array($payment['id_user'], $exceptions)
+        && $age > $delay * 60 && $age < 3600;
+}
+
 function generateUUID()
 {
     $data = openssl_random_pseudo_bytes(16);
@@ -894,32 +960,62 @@ function outputlink($text)
         return $response;
     }
 }
-function DirectPayment($order_id, $image = 'images.jpg')
+function DirectPayment($order_id, $image = 'images.jpg', ?string $receiptMode = null)
 {
+    global $textbotlang;
     $payment = select("Payment_report", "*", "id_order", $order_id, "select", ['cache' => false]);
     if (!$payment) {
         return false;
     }
-    $lock = acquireBotLock('payment-user', (string) $payment['id_user']);
-    if ($lock === null) {
-        if (PHP_SAPI !== 'cli') {
-            http_response_code(503);
-        }
-        return false;
-    }
+    $modeLock = null;
+    $paymentLock = null;
     try {
+        if ($receiptMode !== null) {
+            $modeLock = acquireBotLock('payment', 'receipt-auto-mode');
+            if ($modeLock === null) {
+                if (PHP_SAPI !== 'cli') {
+                    http_response_code(503);
+                }
+                return false;
+            }
+            if (automaticReceiptMode() !== $receiptMode) {
+                return false;
+            }
+        }
+        $paymentLock = acquireBotLock('payment-user', (string) $payment['id_user']);
+        if ($paymentLock === null) {
+            if (PHP_SAPI !== 'cli') {
+                http_response_code(503);
+            }
+            return false;
+        }
         $payment = select("Payment_report", "*", "id_order", $order_id, "select", ['cache' => false]);
         if (!$payment || in_array(strtolower($payment['payment_Status']), ['paid', 'reject'], true)) {
+            return false;
+        }
+        if ($receiptMode !== null && !canAutomaticallyConfirmReceipt($payment, $receiptMode)) {
             return false;
         }
         if (!select("user", "id", "id", $payment['id_user'], "select", ['cache' => false])) {
             return false;
         }
+        if ($receiptMode === 'timer') {
+            $note = $textbotlang['hardcoded']['autoConfirmedByBot'];
+            $payment['dec_not_confirmed'] = $note . (empty($payment['dec_not_confirmed']) ? '' : "\n" . $payment['dec_not_confirmed']);
+        }
         applyConfirmedPayment($payment, $image);
         update("Payment_report", "payment_Status", "paid", "id", $payment['id']);
+        if ($receiptMode === 'timer') {
+            update('Payment_report', 'dec_not_confirmed', $payment['dec_not_confirmed'], 'id', $payment['id']);
+        }
         return true;
     } finally {
-        releaseBotLock($lock);
+        if ($paymentLock !== null) {
+            releaseBotLock($paymentLock);
+        }
+        if ($modeLock !== null) {
+            releaseBotLock($modeLock);
+        }
     }
 }
 

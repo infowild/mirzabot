@@ -11,32 +11,15 @@ require __DIR__ . '/../vendor/autoload.php';
 require_once __DIR__ . '/../jdf.php';
 $ManagePanel = new ManagePanel();
 $setting = select("setting", "*");
-if ($setting['Bot_Status'] == "botstatusoff")
+if ($setting['Bot_Status'] == "botstatusoff" || automaticReceiptMode() !== 'timer') {
     return;
+}
+$textbotlang = languagechange();
 $paymentreports = select("topicid", "idreport", "report", "paymentreport", "select")['idreport'];
 $stmt = $pdo->prepare("SELECT * FROM Payment_report WHERE payment_Status = 'waiting' AND (Payment_Method = 'cart to cart' OR Payment_Method = 'arze digital offline') AND bottype IS NULL");
 $stmt->execute();
-while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-    $timecheck = $setting['timeauto_not_verify'] * 60;
-    if ($row['at_updated'] == null)
-        continue;
-    $since_start = time() - strtotime($row['at_updated']);
-    if ($since_start >= 3600)
-        continue;
-    if ($since_start <= $timecheck)
-        continue;
-    $Payment_report = $row;
-    $list_Exceptions = select("PaySetting", "ValuePay", "NamePay", "Exception_auto_cart", "select")['ValuePay'];
-    $list_Exceptions = is_string($list_Exceptions) ? json_decode($list_Exceptions, true) : [];
-    $Balance_id = select("user", "*", "id", $Payment_report['id_user'], "select");
-    if (in_array($Balance_id['id'], $list_Exceptions))
-        continue;
-    $textbotlang = languagechange();
-    if ($Payment_report['payment_Status'] == "paid") {
-        continue;
-    }
-    update("Payment_report", "dec_not_confirmed", $textbotlang['hardcoded']['autoConfirmedByBot'], "id_order", $Payment_report['id_order']);
-    if (!DirectPayment($Payment_report['id_order'], "../images.jpg")) {
+while ($Payment_report = $stmt->fetch(PDO::FETCH_ASSOC)) {
+    if (!DirectPayment($Payment_report['id_order'], __DIR__ . '/../images.jpg', 'timer')) {
         continue;
     }
     $pricecashback = select("PaySetting", "ValuePay", "NamePay", "chashbackcart", "select")['ValuePay'];

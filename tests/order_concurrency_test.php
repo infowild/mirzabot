@@ -5,6 +5,7 @@ if ($port === false) {
     echo "SKIP: set MIRZABOT_TEST_DB_PORT for the local database integration test\n";
     exit;
 }
+date_default_timezone_set('Asia/Tehran');
 ini_set('display_errors', 'stderr');
 set_error_handler(function ($severity, $message, $file, $line) {
     throw new ErrorException($message, 0, $severity, $file, $line);
@@ -31,10 +32,16 @@ function testConnection($port, string $database = ''): PDO
 foreach (['function.php', 'panels.php'] as $file) {
     $code = file_get_contents(__DIR__ . '/../' . $file);
     $code = preg_replace('/^(?:require_once |ini_set\()[^\r\n]*;\h*\r?$/m', '', $code);
+    $code = str_replace('__DIR__', var_export(dirname(__DIR__), true), $code);
     eval(substr($code, 5));
 }
 
 function sendmessage(...$parameters): array
+{
+    return ['ok' => true];
+}
+
+function Editmessagetext(...$parameters): array
 {
     return ['ok' => true];
 }
@@ -80,11 +87,20 @@ if (isset($argv[1])) {
     expect(preg_match('/^mirzabot_test_[a-f0-9]{12}$/D', $dbname), 'isolated test schema');
     $pdo = testConnection($port, $dbname);
     $setting = select('setting', '*');
+    if ($action === 'receipt-worker') {
+        $code = file_get_contents(__DIR__ . '/../cronbot/croncard.php');
+        $code = preg_replace('/^(?:require(?:_once)? |ini_set\()[^\r\n]*;\h*\r?$/m', '', $code);
+        eval(substr($code, 5));
+        echo 'true';
+        exit;
+    }
     $result = match ($action) {
         'stock' => $ManagePanel->createUser('test', 'plan', $argument, [
             'expire' => 0, 'data_limit' => 0, 'from_id' => 1, 'username' => 'fixture', 'type' => 'buy',
         ]),
         'payment' => DirectPayment($argument),
+        'timer-payment' => DirectPayment($argument, 'images.jpg', 'timer'),
+        'enable-mode' => setAutomaticReceiptMode($argument, true),
         'wallet' => reserveWalletFunds('1', 70),
         'commission' => incrementUserBalance('1', 5),
     };
@@ -115,16 +131,22 @@ try {
     $pdo->exec("INSERT INTO invoice VALUES ('one', '1', 'same_name', 'unpaid', 80, 30, 2, 'fixture plan', 'test', NULL, DEFAULT),
         ('two', '2', 'same_name', 'unpaid', 80, 30, 2, 'fixture plan', 'test', NULL, DEFAULT)");
     $pdo->exec("CREATE TABLE Payment_report (id INT AUTO_INCREMENT PRIMARY KEY, id_user VARCHAR(50), id_order VARCHAR(50),
-        price INT, payment_Status VARCHAR(50), Payment_Method VARCHAR(50), id_invoice VARCHAR(200))");
+        price INT, payment_Status VARCHAR(50), Payment_Method VARCHAR(50), id_invoice VARCHAR(200),
+        at_updated DATETIME, bottype VARCHAR(50), dec_not_confirmed TEXT)");
     $pdo->exec("INSERT INTO Payment_report (id_user, id_order, price, payment_Status, Payment_Method, id_invoice)
         VALUES ('1', 'deposit', 60, 'Unpaid', 'test', 'none'), ('2', 'failed-service', 70, 'Unpaid', 'test', 'getconfigafterpay|@two||plan')");
-    $pdo->exec("CREATE TABLE setting (Channel_Report VARCHAR(50), keyboardmain TEXT, scorestatus INT, status_keyboard_config INT)");
-    $pdo->exec("INSERT INTO setting VALUES ('', '{\"keyboard\":[]}', 0, 0)");
+    $pdo->exec("CREATE TABLE setting (Channel_Report VARCHAR(50), keyboardmain TEXT, scorestatus INT,
+        status_keyboard_config INT, Bot_Status VARCHAR(50), timeauto_not_verify VARCHAR(50))");
+    $pdo->exec("INSERT INTO setting VALUES ('', '{\"keyboard\":[]}', 0, 0, 'botstatuson', '4')");
+    $pdo->exec("CREATE TABLE PaySetting (NamePay VARCHAR(100) PRIMARY KEY, ValuePay TEXT)");
+    $pdo->exec("INSERT INTO PaySetting VALUES ('statuscardautoconfirm', 'offautoconfirm'),
+        ('autoconfirmcart', 'offauto'), ('Exception_auto_cart', '{}'), ('chashbackcart', '0')");
     $pdo->exec("CREATE TABLE affiliates (status_commission VARCHAR(50))");
     $pdo->exec("INSERT INTO affiliates VALUES ('offcommission')");
     $pdo->exec("CREATE TABLE admin (id_admin VARCHAR(50))");
     $pdo->exec("CREATE TABLE topicid (report VARCHAR(50), idreport INT)");
-    $pdo->exec("INSERT INTO topicid VALUES ('buyreport', 0), ('otherservice', 0), ('otherreport', 0), ('errorreport', 0), ('porsantreport', 0)");
+    $pdo->exec("INSERT INTO topicid VALUES ('buyreport', 0), ('otherservice', 0), ('otherreport', 0),
+        ('errorreport', 0), ('porsantreport', 0), ('paymentreport', 0)");
 
     $pdo->exec("INSERT INTO manualsell (codepanel, codeproduct, status, contentrecord) VALUES ('test', 'plan', 'active', 'fixture-config')");
     $pdo->exec("CREATE TRIGGER overlap_claim BEFORE UPDATE ON manualsell FOR EACH ROW DO SLEEP(0.4)");
@@ -175,7 +197,55 @@ try {
     expect((float) $pdo->query("SELECT Balance FROM user WHERE id = '2'")->fetchColumn() === 95.0, 'overpayment is credited to the correct wallet');
     expect($ManagePanel->DataUser('test', 'first_account')['subscription_url'] === $services['four'], 'service lookup returns the correct assigned configuration');
     expect($ManagePanel->DataUser('test', 'never_created')['status'] === 'Unsuccessful', 'missing manual service returns a controlled failure');
-    echo "PASS: 21 MySQL/MariaDB order and wallet regression assertions\n";
+
+    $receivedAt = new DateTimeImmutable();
+    $insert = $pdo->prepare("INSERT INTO Payment_report (id_user, id_order, price, payment_Status, Payment_Method, id_invoice, at_updated, bottype, dec_not_confirmed)
+        VALUES ('1', ?, 10, ?, ?, 'none', ?, ?, 'receipt fixture')");
+    foreach ([
+        ['timer-receipt', 'waiting', 'cart to cart', 600, null],
+        ['manual-receipt', 'waiting', 'cart to cart', 600, null],
+        ['sms-receipt', 'Unpaid', 'cart to cart', 600, null],
+        ['too-recent', 'waiting', 'cart to cart', 30, null],
+        ['too-old', 'waiting', 'cart to cart', 7200, null],
+        ['gateway', 'waiting', 'zarinpal', 600, null],
+        ['other-bot', 'waiting', 'cart to cart', 600, 'child'],
+    ] as [$order, $status, $method, $age, $bot]) {
+        $insert->execute([$order, $status, $method, $receivedAt->modify("-$age seconds")->format('Y-m-d H:i:s'), $bot]);
+    }
+    $receipt = fn(string $order) => select('Payment_report', '*', 'id_order', $order, 'select', ['cache' => false]);
+    $balance = fn() => (float) select('user', 'Balance', 'id', '1', 'select', ['cache' => false])['Balance'];
+    expect(runTogether('receipt-worker', ['unused']) === [true], 'the actual worker runs with both receipt modes disabled');
+    expect($receipt('timer-receipt')['payment_Status'] === 'waiting', 'disabled cron leaves an eligible bank receipt waiting');
+    expect($receipt('timer-receipt')['dec_not_confirmed'] === 'receipt fixture' && $balance() === 70.0, 'disabled cron leaves the receipt and wallet intact');
+    expect(!DirectPayment('sms-receipt', 'images.jpg', 'sms'), 'disabled SMS settlement refuses a valid card order');
+    expect(DirectPayment('manual-receipt'), 'explicit manual approval works while both modes are disabled');
+    expect($receipt('manual-receipt')['dec_not_confirmed'] === 'receipt fixture' && $balance() === 80.0, 'manual approval preserves the note and credits once');
+
+    $results = runTogether('enable-mode', ['timer', 'sms']);
+    expect(count(array_filter($results)) === 1, 'simultaneous admin changes cannot enable both modes');
+    expect(setAutomaticReceiptMode('sms', false) && setAutomaticReceiptMode('timer', true), 'timer can be enabled explicitly');
+    expect(!setAutomaticReceiptMode('sms', true) && automaticReceiptMode() === 'timer', 'enabling SMS while the timer is active is refused');
+    expect(!DirectPayment('sms-receipt', 'images.jpg', 'timer'), 'timer requires a submitted receipt');
+    foreach (['too-recent', 'too-old', 'gateway', 'other-bot'] as $order) {
+        expect(!DirectPayment($order, 'images.jpg', 'timer'), "timer rejects ineligible order $order");
+    }
+    $pdo->exec("UPDATE PaySetting SET ValuePay = '[\"1\"]' WHERE NamePay = 'Exception_auto_cart'");
+    expect(!DirectPayment('timer-receipt', 'images.jpg', 'timer'), 'timer respects the exception list');
+    $pdo->exec("UPDATE PaySetting SET ValuePay = '{}' WHERE NamePay = 'Exception_auto_cart'");
+    $pdo->exec("UPDATE PaySetting SET ValuePay = 'onautoconfirm' WHERE NamePay = 'statuscardautoconfirm'");
+    expect(automaticReceiptMode() === null && !DirectPayment('timer-receipt', 'images.jpg', 'timer')
+        && !DirectPayment('sms-receipt', 'images.jpg', 'sms'), 'conflicting settings block both automatic paths');
+    expect(setAutomaticReceiptMode('sms', false), 'an administrator can turn off a conflicting mode');
+    $results = runTogether('timer-payment', ['timer-receipt', 'timer-receipt']);
+    expect(count(array_filter($results)) === 1 && $balance() === 90.0, 'enabled timer credits a valid receipt exactly once');
+    expect(str_contains($receipt('timer-receipt')['dec_not_confirmed'], 'receipt fixture')
+        && str_contains($receipt('timer-receipt')['dec_not_confirmed'], $textbotlang['hardcoded']['autoConfirmedByBot']), 'automatic confirmation retains receipt evidence and identifies the timer');
+    $insert->execute(['worker-receipt', 'waiting', 'cart to cart', $receivedAt->modify('-10 minutes')->format('Y-m-d H:i:s'), null]);
+    expect(runTogether('receipt-worker', ['unused']) === [true] && $receipt('worker-receipt')['payment_Status'] === 'paid'
+        && $balance() === 100.0, 'enabled worker settles an eligible submitted receipt');
+    expect(setAutomaticReceiptMode('timer', false) && setAutomaticReceiptMode('sms', true), 'SMS can be enabled after disabling the timer');
+    expect(DirectPayment('sms-receipt', 'images.jpg', 'sms') && $balance() === 110.0, 'enabled SMS mode credits the matching bank order');
+    echo "PASS: MySQL/MariaDB order, wallet, and automatic receipt confirmation regressions\n";
 } finally {
     $pdo = null;
     $connection->exec("DROP DATABASE `$dbname`");
