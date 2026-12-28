@@ -1820,7 +1820,6 @@ function activecron()
         $job('*/1 * * * *', 'activeconfig'),
         $job('*/1 * * * *', 'disableconfig'),
         $job('*/1 * * * *', 'iranpay1'),
-        $job('0 */5 * * *', 'backupbot'),
         $job('*/2 * * * *', 'gift'),
         $job('*/30 * * * *', 'expireagent'),
         $job('*/15 * * * *', 'on_hold'),
@@ -1829,6 +1828,12 @@ function activecron()
         $job('*/15 * * * *', 'uptime_panel'),
     ];
 
+    $backupScript = __DIR__ . '/cronbot/backupbot.php';
+    $systemCron = is_readable('/etc/cron.d/mirzabot') ? file_get_contents('/etc/cron.d/mirzabot') : '';
+    if (!preg_match('~^[\t ]*[^#\s].*' . preg_quote($backupScript, '~') . '(?:[\t ]|$)~m', (string) $systemCron)) {
+        $cronCommands[] = '0 */5 * * * /usr/bin/php8.2 ' . escapeshellarg($backupScript)
+            . ' >>/var/backups/mirzabot/backup.log 2>&1';
+    }
     addCronIfNotExists($cronCommands);
 }
 function createInvoice($amount)

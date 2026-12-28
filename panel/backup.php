@@ -169,7 +169,7 @@ function backup_looks_like_sql(string $path): bool
  * Resolve uploaded zip/sql to a local .sql path inside $workDir.
  * Never uses config.php from the archive.
  */
-function backup_extract_sql(string $uploadedPath, string $origName, string $workDir, string &$err = ''): ?string
+function backup_extract_sql(string $uploadedPath, string $origName, string $workDir, string &$err = '', string $password = ''): ?string
 {
     $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
     if ($ext === 'sql') {
@@ -221,7 +221,11 @@ function backup_extract_sql(string $uploadedPath, string $origName, string $work
             continue;
         }
         $stat = $zip->statIndex($i);
-        $candidates[] = ['index' => $i, 'name' => $norm, 'size' => (int) ($stat['size'] ?? 0)];
+        $candidates[] = [
+            'index' => $i,
+            'size' => (int) ($stat['size'] ?? 0),
+            'encrypted' => (int) ($stat['encryption_method'] ?? ZipArchive::EM_NONE) !== ZipArchive::EM_NONE,
+        ];
     }
 
     if (!$candidates) {
@@ -232,11 +236,21 @@ function backup_extract_sql(string $uploadedPath, string $origName, string $work
 
     usort($candidates, fn($a, $b) => $b['size'] <=> $a['size']);
     $pick = $candidates[0];
+    if ($pick['encrypted'] && $password === '') {
+        $zip->close();
+        $err = 'رمز فایل بکاپ را وارد کنید.';
+        return null;
+    }
+    if ($password !== '' && !$zip->setPassword($password)) {
+        $zip->close();
+        $err = 'رمز فایل بکاپ قابل استفاده نیست.';
+        return null;
+    }
     $dest = $workDir . DIRECTORY_SEPARATOR . 'restore.sql';
-    $stream = $zip->getStream($pick['name']);
+    $stream = @$zip->getStreamIndex($pick['index']);
     if ($stream === false) {
         $zip->close();
-        $err = 'خواندن SQL از zip ناموفق بود.';
+        $err = $pick['encrypted'] ? 'خواندن بکاپ رمزدار ناموفق بود. رمز و فایل را بررسی کنید.' : 'خواندن SQL از zip ناموفق بود.';
         return null;
     }
     $out = @fopen($dest, 'wb');
@@ -246,18 +260,12 @@ function backup_extract_sql(string $uploadedPath, string $origName, string $work
         $err = 'نوشتن فایل موقت ناموفق بود.';
         return null;
     }
-    while (!feof($stream)) {
-        $chunk = fread($stream, 1024 * 1024);
-        if ($chunk === false) {
-            break;
-        }
-        fwrite($out, $chunk);
-    }
-    fclose($out);
-    fclose($stream);
-    $zip->close();
+    $written = @stream_copy_to_stream($stream, $out);
+    $outputClosed = fclose($out);
+    $streamClosed = fclose($stream);
+    $zipClosed = $zip->close();
 
-    if (!backup_looks_like_sql($dest)) {
+    if ($written !== $pick['size'] || !$outputClosed || !$streamClosed || !$zipClosed || !backup_looks_like_sql($dest)) {
         $err = 'فایل SQL داخل zip معتبر به نظر نمی‌رسد.';
         return null;
     }
@@ -501,9 +509,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
 
+            $password = $_POST['backup_password'] ?? '';
+            if (!is_string($password) || strlen($password) > 256) {
+                flash('error', 'رمز فایل بکاپ نامعتبر است.');
+                header('Location: backup.php');
+                exit;
+            }
             $work = backup_tmp_dir();
             $extractErr = '';
-            $sqlPath = backup_extract_sql($tmpName, $origName, $work, $extractErr);
+            $sqlPath = backup_extract_sql($tmpName, $origName, $work, $extractErr, $password);
             if ($sqlPath === null) {
                 flash('error', $extractErr ?: 'استخراج بکاپ ناموفق بود.');
                 backup_rm_tree($work);
@@ -664,7 +678,7 @@ include __DIR__ . '/inc/layout_head.php';
     <div class="card-head">
       <div>
         <div class="card-title">بازیابی از فایل</div>
-        <div class="card-subtitle">آپلود zip بکاپ ربات یا فایل .sql</div>
+        <div class="card-subtitle">آپلود ZIP بکاپ ربات، ZIP رمزدارِ تلگرام یا فایل SQL</div>
       </div>
     </div>
     <form method="POST" enctype="multipart/form-data" class="card-body" style="display:flex;flex-direction:column;gap:14px"
@@ -676,6 +690,12 @@ include __DIR__ . '/inc/layout_head.php';
         <label>فایل بکاپ (.zip یا .sql)</label>
         <input type="file" name="backup_file" class="input" accept=".zip,.sql,application/zip,application/sql,text/plain" required
                <?= ($hasMysql && $hasDump) ? '' : 'disabled' ?>>
+      </div>
+
+      <div class="field">
+        <label for="backup_password">رمز فایل بکاپ تلگرام</label>
+        <input type="password" name="backup_password" id="backup_password" class="input"
+               autocomplete="new-password" dir="ltr" maxlength="256" placeholder="برای فایل رمزدار وارد کنید">
       </div>
 
       <div class="field">

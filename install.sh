@@ -217,6 +217,10 @@ cat >/etc/apache2/sites-available/mirzabot.conf <<EOF
         Require all denied
     </Directory>
 
+    <Directory /var/www/mirzabot/.git>
+        Require all denied
+    </Directory>
+
     SSLEngine on
     SSLCertificateFile $CERT_DIR/fullchain.pem
     SSLCertificateKeyFile $CERT_DIR/privkey.pem
@@ -263,6 +267,15 @@ echo "Webhook response: $WEBHOOK_RESULT"
 
 ### 10. Cron jobs
 echo "==> Installing cron jobs ..."
+install -d -o www-data -g www-data -m 0700 /var/backups/mirzabot
+install -d -o root -g www-data -m 0750 /etc/mirzabot-backup
+if [[ ! -e /etc/mirzabot-backup/telegram-password ]]; then
+  backup_password_tmp=$(mktemp /etc/mirzabot-backup/.password.XXXXXX)
+  /usr/bin/php8.2 -r 'echo bin2hex(random_bytes(32)), PHP_EOL;' > "$backup_password_tmp"
+  chown root:www-data "$backup_password_tmp"
+  chmod 0640 "$backup_password_tmp"
+  mv -T -- "$backup_password_tmp" /etc/mirzabot-backup/telegram-password
+fi
 
 # Remove only legacy MirzaBot entries and preserve unrelated crontab jobs.
 if command -v crontab >/dev/null 2>&1; then
@@ -285,7 +298,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 */10 * * * * www-data flock -n /run/lock/mirzabot-expire-agent.lock php /var/www/mirzabot/cronbot/expireagent.php >/dev/null 2>&1
 */10 * * * * www-data flock -n /run/lock/mirzabot-payment-expire.lock php /var/www/mirzabot/cronbot/payment_expire.php >/dev/null 2>&1
 0 * * * * www-data flock -n /run/lock/mirzabot-statusday.lock php /var/www/mirzabot/cronbot/statusday.php >/dev/null 2>&1
-0 3 * * * www-data flock -n /run/lock/mirzabot-backup.lock php /var/www/mirzabot/cronbot/backupbot.php >/dev/null 2>&1
+0 3 * * * www-data /usr/bin/php8.2 /var/www/mirzabot/cronbot/backupbot.php >>/var/backups/mirzabot/backup.log 2>&1
 */15 * * * * www-data flock -n /run/lock/mirzabot-iranpay.lock php /var/www/mirzabot/cronbot/iranpay1.php >/dev/null 2>&1
 */15 * * * * www-data flock -n /run/lock/mirzabot-plisio.lock php /var/www/mirzabot/cronbot/plisio.php >/dev/null 2>&1
 EOF

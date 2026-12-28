@@ -224,6 +224,22 @@ include __DIR__ . '/inc/layout_head.php';
 
 <?php elseif ($tab === 'system'): ?>
 
+    <?php
+    require_once __DIR__ . '/inc/update.php';
+    $canUpdateApp = PanelAppUpdate::allowed($pdo, (string) $_SESSION['admin_user'], (string) ($adminnumber ?? ''));
+    ?>
+    <?php if ($canUpdateApp): ?>
+        <div class="card fade-up" style="margin-bottom:16px">
+            <div class="card-head">
+                <div>
+                    <div class="card-title">به‌روزرسانی میرزابات</div>
+                    <div class="card-subtitle">بررسی و نصب نسخهٔ منتشرشده از مخزن پروژه</div>
+                </div>
+                <a href="update.php" class="btn btn-primary btn-sm"><?= icon('server', 13) ?> باز کردن</a>
+            </div>
+        </div>
+    <?php endif; ?>
+
     <div class="card fade-up" style="margin-bottom:16px">
         <div class="card-head">
             <div>
